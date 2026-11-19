@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The local OTel collector is now 0.163.2
+- **Breaking:** Elasticsearch export writes to the data streams `traces-generic.otel-default`, `metrics-generic.otel-default` and `logs-generic.otel-default`; traces no longer go to your traces index
+- **Breaking:** Elasticsearch export uses the OTel document format
+- Metrics are now exported to Elasticsearch
+- `server install` no longer asks for a traces index when configuring Elasticsearch export
+- Existing installations keep their collector and its configuration until `server install` is run again
+
 ## [0.40.0] - 2026-11-18
 
 ### Added
