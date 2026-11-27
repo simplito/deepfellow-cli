@@ -20,6 +20,7 @@ from deepfellow.common.rest import get as rest_get
 from deepfellow.common.state import state
 from deepfellow.server.utils.login import get_token
 from deepfellow.workspace.utils.public_url import is_loopback_host
+from deepfellow.workspace.utils.server import server_base_url
 
 WEBHOOK_PATH = "/webhooks/df-server"
 WEBHOOK_SECRET_KEY = "DF_SERVER_WEBHOOK_SECRET"
@@ -140,10 +141,7 @@ def _remove_old_endpoint(server: str, token: str, organization_id: str, project_
 def _workspace_server_url(passed: Passed, existing: Mapping[str, str]) -> str | None:
     """Return the DeepFellow Server address Workspace talks to, without the `/v1` suffix, if it is known."""
     url = passed.get("DF_SERVER_URL") or existing.get("DF_SERVER_URL")
-    if not url:
-        return None
-    url = url.rstrip("/")
-    return url.removesuffix("/v1").rstrip("/")
+    return server_base_url(url) if url else None
 
 
 def _has_stored_login() -> bool:

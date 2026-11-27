@@ -16,8 +16,15 @@ _INFO_TIMEOUT_SECONDS = 5.0
 _failed: set[tuple[str, str]] = set()
 
 
-def _base(server_url: str) -> str:
-    """Strip the trailing slash and `/v1` from a Server URL."""
+def server_base_url(server_url: str) -> str:
+    """Return the DeepFellow Server root: the URL without the trailing slash and `/v1`.
+
+    Args:
+        server_url: DeepFellow Server URL, with or without the trailing `/v1`.
+
+    Returns:
+        The URL every Server path is appended to, e.g. `http://server:8000`.
+    """
     return server_url.rstrip("/").removesuffix("/v1")
 
 
@@ -31,13 +38,13 @@ def server_lookup_failed(server_url: str, api_key: str) -> bool:
     Returns:
         `True` when an earlier request failed.
     """
-    return (_base(server_url), api_key) in _failed
+    return (server_base_url(server_url), api_key) in _failed
 
 
 def _get_json(server_url: str, api_key: str, path: str) -> object | None:
     """GET a JSON document from Server, with one availability check and one warning per Server and key.
 
-    The URL meant for the container (e.g. `http://server:8000/v1`) often does not resolve on this host, so when it
+    The URL meant for the container (e.g. `http://server:8000`) often does not resolve on this host, so when it
     cannot be reached the host URL from the CLI config is tried too.
 
     Args:
@@ -48,13 +55,13 @@ def _get_json(server_url: str, api_key: str, path: str) -> object | None:
     Returns:
         The decoded JSON, or `None` when the request failed (reported once) or failed earlier.
     """
-    base = _base(server_url)
+    base = server_base_url(server_url)
     if (base, api_key) in _failed:
         return None
     bases = [base]
     host_url = state.cli_config.get("df_server_url")
-    if isinstance(host_url, str) and host_url and _base(host_url) != base:
-        bases.append(_base(host_url))
+    if isinstance(host_url, str) and host_url and server_base_url(host_url) != base:
+        bases.append(server_base_url(host_url))
     first_error: tuple[str, Exception] | None = None  # the failure of the URL the user gave
     for candidate in bases:
         url = f"{candidate}{path}"
@@ -155,7 +162,7 @@ def _is_tls_error(exc: BaseException) -> bool:
 def is_server_reachable(server_url: str) -> bool:
     """Check whether anything answers at the DeepFellow Server URL.
 
-    The URL meant for the container (e.g. `http://server:8000/v1`) often does not resolve on this host, so the host
+    The URL meant for the container (e.g. `http://server:8000`) often does not resolve on this host, so the host
     URL from the CLI config is tried too. Any HTTP answer counts: the check is about the Server being up, not
     about the API key or the certificate.
 
@@ -165,10 +172,10 @@ def is_server_reachable(server_url: str) -> bool:
     Returns:
         True when a request to the URL (or to the host URL from the CLI config) got an HTTP answer.
     """
-    bases = [_base(server_url)]
+    bases = [server_base_url(server_url)]
     host_url = state.cli_config.get("df_server_url")
-    if isinstance(host_url, str) and host_url and _base(host_url) not in bases:
-        bases.append(_base(host_url))
+    if isinstance(host_url, str) and host_url and server_base_url(host_url) not in bases:
+        bases.append(server_base_url(host_url))
     for base in bases:
         echo.debug(f"GET {base}")
         try:

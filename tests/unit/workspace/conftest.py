@@ -8,7 +8,7 @@ import pytest
 from deepfellow.workspace.utils.install import write_stack
 
 INSTALLED_ENV: dict[str, str] = {
-    "DF_SERVER_URL": "http://server:8000/v1",
+    "DF_SERVER_URL": "http://server:8000",
     "DF_SERVER_API_KEY": "server-api-key",
     "DF_SERVER_ORGANIZATION_ID": "org",
     "DF_SERVER_PROJECT_ID": "proj",

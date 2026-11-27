@@ -39,7 +39,12 @@ from deepfellow.workspace.utils.install import (
 from deepfellow.workspace.utils.install import install as install_util
 from deepfellow.workspace.utils.options import directory_option
 from deepfellow.workspace.utils.public_url import apply_https_settings, insecure_context_warning, resolve_public_url
-from deepfellow.workspace.utils.server import list_server_models, resolve_server_ids, server_lookup_failed
+from deepfellow.workspace.utils.server import (
+    list_server_models,
+    resolve_server_ids,
+    server_base_url,
+    server_lookup_failed,
+)
 from deepfellow.workspace.utils.validation import validate_mcp_auth_token
 from deepfellow.workspace.utils.webhook import configure_webhook
 
@@ -157,7 +162,7 @@ def _fill_server_ids(passed: dict[str, str | None], key: str, existing: dict[str
             return False
         echo.warning(
             "Could not get the organization and project ids from DeepFellow Server (GET /info with the given API key). "
-            "The Server may be unreachable from this host (the URL for the container, e.g. http://server:8000/v1, "
+            "The Server may be unreachable from this host (the URL for the container, e.g. http://server:8000, "
             "may not resolve here), reject the key, or be too old to report them. "
             "Give them with --df-server-organization-id and --df-server-project-id."
         )
@@ -187,7 +192,12 @@ def _known_server_models(passed: dict[str, str | None], kept: str | None, existi
     if not server_url or not api_key:
         return None
     # A new API key may belong to another project, so the kept model may no longer be usable.
-    server_changed = server_url != existing.get("DF_SERVER_URL") or api_key != existing.get("DF_SERVER_API_KEY")
+    existing_url = existing.get("DF_SERVER_URL")
+    server_changed = (
+        not existing_url
+        or server_base_url(server_url) != server_base_url(existing_url)
+        or api_key != existing.get("DF_SERVER_API_KEY")
+    )
     if kept and not server_changed:
         return None
     models = list_server_models(server_url, api_key)
@@ -454,8 +464,8 @@ def install(
         None,
         envvar="DF_WORKSPACE_DF_SERVER_URL",
         callback=validate_url,
-        help="DeepFellow Server URL, including /v1, as the Workspace container reaches it (e.g. "
-        "http://server:8000/v1 on the infra network; localhost does not work from inside the container). "
+        help="DeepFellow Server URL, without /v1, as the Workspace container reaches it (e.g. "
+        "http://server:8000 on the infra network; localhost does not work from inside the container). "
         "The CLI uses it too, so when it is not reachable from this host the ids and model are asked for.",
     ),
     df_server_api_key: str | None = typer.Option(

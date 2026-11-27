@@ -16,7 +16,7 @@ app = typer.Typer()
 
 ENV_METADATA: dict[str, EnvMetadata] = {
     "DF_SERVER_URL": EnvMetadata(
-        description="DeepFellow Server URL, including /v1, as the Workspace container reaches it."
+        description="DeepFellow Server URL, without /v1, as the Workspace container reaches it."
     ),
     "DF_SERVER_API_KEY": EnvMetadata(description="DeepFellow Server project API key.", sensitive=True),
     "DF_SERVER_ORGANIZATION_ID": EnvMetadata(description="DeepFellow Server organization id."),

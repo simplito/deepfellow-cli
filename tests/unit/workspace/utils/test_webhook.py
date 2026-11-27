@@ -181,7 +181,7 @@ def test_configure_webhook_with_yes_registers_on_workspace_server_without_defaul
     passed: dict[str, str | None] = {
         "DF_SERVER_ORGANIZATION_ID": "org",
         "DF_SERVER_PROJECT_ID": "proj",
-        "DF_SERVER_URL": "https://df.example.com/v1",
+        "DF_SERVER_URL": "https://df.example.com",
     }
 
     configure_webhook(passed, {}, "https://workspace.example.com")
@@ -370,6 +370,7 @@ def test_configure_webhook_prefers_passed_secret_over_existing(
         ("https://df.example.com/v1", "https://df.example.com"),
         ("https://df.example.com/v1/", "https://df.example.com"),
         ("https://df.example.com/", "https://df.example.com"),
+        ("https://df.example.com", "https://df.example.com"),
     ],
 )
 @mock.patch(f"{_MODULE}.echo")
@@ -530,7 +531,7 @@ def test_configure_webhook_uses_cli_server_url_without_default_server_prompt(
     mock_health: Mock, mock_server: Mock, mock_token: Mock, mock_register: Mock, mock_echo: Mock
 ) -> None:
     passed: dict[str, str | None] = {
-        "DF_SERVER_URL": "http://server:8000/v1",
+        "DF_SERVER_URL": "http://server:8000",
         "DF_SERVER_ORGANIZATION_ID": "org",
         "DF_SERVER_PROJECT_ID": "proj",
     }
