@@ -38,7 +38,7 @@ from deepfellow.workspace.utils.install import (
 )
 
 PASSED: dict[str, str | None] = {
-    "DF_SERVER_URL": "https://df.example.com/v1",
+    "DF_SERVER_URL": "https://df.example.com",
     "DF_SERVER_API_KEY": "key",
     "DF_SERVER_ORGANIZATION_ID": "org",
     "DF_SERVER_PROJECT_ID": "proj",

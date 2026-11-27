@@ -104,7 +104,7 @@ WORKSPACE_API_KEY_NAME = "app"
 # .env keys of an external MongoDB/Redis, which `_workspace_install()` forgets so the bundled ones are used.
 _WORKSPACE_LOCAL_SERVICE_KEYS = ("MONGO_DB_URL", "MONGO_DB_NAME", "REDIS_URL")
 # DeepFellow Server as the Workspace container reaches it, on the Docker network shared with Server.
-_SERVER_URL_IN_DOCKER_NETWORK = f"http://{SERVER_CONTAINER_NAME}:{DF_SERVER_PORT}/v1"
+_SERVER_URL_IN_DOCKER_NETWORK = f"http://{SERVER_CONTAINER_NAME}:{DF_SERVER_PORT}"
 # Steps asking and installing Workspace; see `_build_steps()`.
 STEP_WORKSPACE_CONFIG = "workspace_config"
 STEP_WORKSPACE_INSTALL = "workspace_install"

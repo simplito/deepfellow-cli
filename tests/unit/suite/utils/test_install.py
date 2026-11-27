@@ -1646,7 +1646,7 @@ def test_workspace_install_passes_project_key_admin_and_small_model(mock_install
     assert mock_install_workspace.call_count == 1
     assert mock_install_workspace.call_args == mock.call(
         {
-            "DF_SERVER_URL": "http://server:8000/v1",
+            "DF_SERVER_URL": "http://server:8000",
             "DF_SERVER_API_KEY": "secret-key",
             "DF_SERVER_ORGANIZATION_ID": "org-1",
             "DF_SERVER_PROJECT_ID": "project-1",

@@ -9,7 +9,23 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from deepfellow.workspace.utils.server import _failed, is_server_reachable, list_server_models, resolve_server_ids
+from deepfellow.workspace.utils.server import (
+    _failed,
+    is_server_reachable,
+    list_server_models,
+    resolve_server_ids,
+    server_base_url,
+)
+
+
+@pytest.mark.parametrize(
+    "server_url",
+    ["http://server:8000", "http://server:8000/", "http://server:8000/v1", "http://server:8000/v1/"],
+)
+def test_server_base_url_strips_trailing_slash_and_v1(server_url: str) -> None:
+    result = server_base_url(server_url)
+
+    assert result == "http://server:8000"
 
 
 def _response(status_code: int, payload: object) -> httpx.Response:
@@ -192,28 +208,32 @@ def test_server_lookups_warn_and_request_once_for_unreachable_server(mock_get: M
     assert mock_echo.warning.call_count == 1
 
 
+@pytest.mark.parametrize("server_url", ["http://server:8000/v1", "http://server:8000"])
 @mock.patch("deepfellow.workspace.utils.server.state")
 @mock.patch("deepfellow.workspace.utils.server.httpx.get")
-def test_resolve_server_ids_falls_back_to_host_url_from_cli_config(mock_get: Mock, mock_state: Mock) -> None:
+def test_resolve_server_ids_falls_back_to_host_url_from_cli_config(
+    mock_get: Mock, mock_state: Mock, server_url: str
+) -> None:
     mock_state.cli_config = {"df_server_url": "http://localhost:8000"}
     mock_get.side_effect = [
         httpx.ConnectError("no such host"),
         _response(200, {"organization_id": "o", "project_id": "p"}),
     ]
 
-    result = resolve_server_ids("http://server:8000/v1", "key")
+    result = resolve_server_ids(server_url, "key")
 
     assert result == ("o", "p")
     assert mock_get.call_args.args == ("http://localhost:8000/info",)
 
 
+@pytest.mark.parametrize("server_url", ["https://df.example.com/v1", "https://df.example.com"])
 @mock.patch("deepfellow.workspace.utils.server.state")
 @mock.patch("deepfellow.workspace.utils.server.httpx.get")
-def test_is_server_reachable_remote_url_answers_returns_true(mock_get: Mock, mock_state: Mock) -> None:
+def test_is_server_reachable_remote_url_answers_returns_true(mock_get: Mock, mock_state: Mock, server_url: str) -> None:
     mock_state.cli_config = {}
     mock_get.return_value = _response(404, {})
 
-    assert is_server_reachable("https://df.example.com/v1") is True
+    assert is_server_reachable(server_url) is True
     assert mock_get.call_args == mock.call("https://df.example.com", timeout=5.0)
 
 
@@ -225,13 +245,16 @@ def test_is_server_reachable_connection_refused_returns_false(mock_get: Mock, mo
     assert is_server_reachable("https://df.example.com/v1") is False
 
 
+@pytest.mark.parametrize("server_url", ["http://server:8000/v1", "http://server:8000"])
 @mock.patch("deepfellow.workspace.utils.server.state")
 @mock.patch("deepfellow.workspace.utils.server.httpx.get")
-def test_is_server_reachable_container_url_down_falls_back_to_host_url(mock_get: Mock, mock_state: Mock) -> None:
+def test_is_server_reachable_container_url_down_falls_back_to_host_url(
+    mock_get: Mock, mock_state: Mock, server_url: str
+) -> None:
     mock_state.cli_config = {"df_server_url": "http://localhost:8000"}
     mock_get.side_effect = [httpx.ConnectError("no such host"), _response(200, {})]
 
-    assert is_server_reachable("http://server:8000/v1") is True
+    assert is_server_reachable(server_url) is True
     assert mock_get.call_count == 2
     assert mock_get.call_args == mock.call("http://localhost:8000", timeout=5.0)
 

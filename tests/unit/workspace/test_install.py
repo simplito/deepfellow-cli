@@ -80,7 +80,7 @@ def _call(directory: Path, **overrides: Any) -> None:
         "bind_address": "",
         "docker_network": "net",
         "public_url": None,
-        "df_server_url": "https://df.example.com/v1",
+        "df_server_url": "https://df.example.com",
         "df_server_api_key": "key",
         "df_server_organization_id": "org",
         "df_server_project_id": "proj",
@@ -111,7 +111,7 @@ def test_install_passes_values_to_util_and_reports_stored_url(
         "docker_network": "net",
         "existing": {},
         "passed": {
-            "DF_SERVER_URL": "https://df.example.com/v1",
+            "DF_SERVER_URL": "https://df.example.com",
             "DF_SERVER_API_KEY": "key",
             "DF_SERVER_ORGANIZATION_ID": "org",
             "DF_SERVER_PROJECT_ID": "proj",
@@ -236,7 +236,7 @@ def test_install_interactive_url_prompt_is_validated(
     mock_confirm: Mock,
     tmp_path: Path,
 ) -> None:
-    mock_echo.prompt_until_valid.return_value = "https://df.example.com/v1"
+    mock_echo.prompt_until_valid.return_value = "https://df.example.com"
 
     _call(tmp_path, df_server_url=None)
 
@@ -489,7 +489,7 @@ def test_install_takes_organization_and_project_ids_from_server(
     _call(tmp_path, df_server_organization_id=None, df_server_project_id=None)
 
     assert mock_resolve_server_ids.call_count == 1
-    assert mock_resolve_server_ids.call_args == mock.call("https://df.example.com/v1", "key")
+    assert mock_resolve_server_ids.call_args == mock.call("https://df.example.com", "key")
     passed = mock_util.call_args.kwargs["passed"]
     assert passed["DF_SERVER_ORGANIZATION_ID"] == "org-from-server"
     assert passed["DF_SERVER_PROJECT_ID"] == "proj-from-server"
@@ -635,7 +635,7 @@ def test_install_single_server_model_is_chosen_without_asking(
 
     _call(tmp_path / "ws", small_model=None)
 
-    assert mock_list_server_models.call_args == mock.call("https://df.example.com/v1", "key")
+    assert mock_list_server_models.call_args == mock.call("https://df.example.com", "key")
     assert mock_util.call_args.kwargs["passed"]["SMALL_MODEL"] == "only-one"
     assert mock_echo.prompt_until_valid.call_count == 0
     assert mock_echo.choice.call_count == 0
@@ -847,7 +847,7 @@ def test_install_reinstall_with_new_api_key_checks_kept_small_model(
     with pytest.raises(typer.Exit):
         _call(tmp_path, small_model=None)
 
-    assert mock_list_server_models.call_args == mock.call("https://df.example.com/v1", "key")
+    assert mock_list_server_models.call_args == mock.call("https://df.example.com", "key")
     assert mock_util.call_count == 0
     assert "--small-model" in mock_echo.error.call_args.args[0]
 
