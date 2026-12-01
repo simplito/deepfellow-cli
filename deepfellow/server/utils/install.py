@@ -564,6 +564,7 @@ def resolve(
     port: int,
     otel_url: str | None,
     otel_local: bool,
+    otel_collector_http_url: str | None = None,
     infra_url: str,
     infra_api_key: str | None,
     docker_network: str,
@@ -610,6 +611,7 @@ def resolve(
         port: Published port to serve the DeepFellow Server from.
         otel_url: Existing Open Telemetry collector URL, if any.
         otel_local: Whether to install a local debug-only Open Telemetry collector.
+        otel_collector_http_url: OTLP/HTTP URL of the external Open Telemetry collector, if any.
         infra_url: DeepFellow Infra URL to connect to.
         infra_api_key: DeepFellow Infra API key. If not given, falls back to the `DF_INFRA_API_KEY`
             recorded in a local `infra install`'s own `.env` (`DF_INFRA_DIRECTORY / ".env"`), same as
@@ -814,7 +816,7 @@ def resolve(
         metrics_username = generate_password(8)
         metrics_password = generate_password(12)
 
-    otel = configure_otel(directory, otel_url, original_env_content, otel_local)
+    otel = configure_otel(directory, otel_url, original_env_content, otel_local, otel_collector_http_url)
 
     # The Knowledge Graph embeds with the vector DB's embedding model (a dense one is asked for instead if it's
     # sparse); without a vector DB, the CLI's default one.
@@ -1159,6 +1161,10 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
         shared_envs.append("DF_OTEL_EXPORTER_OTLP_ENDPOINT=${DF_OTEL_EXPORTER_OTLP_ENDPOINT}")
         shared_envs.append("DF_OTEL_TRACING_ENABLED=${DF_OTEL_TRACING_ENABLED}")
 
+    # Independent of tracing: the server forwards telemetry of other applications here.
+    if config.otel.envs.get("DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT"):
+        shared_envs.append("DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=${DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT}")
+
     if not config.is_vectordb_active:
         shared_envs = [env for env in shared_envs if not env.startswith("DF_VECTOR_DATABASE__") or "ACTIVE" in env]
 
@@ -1365,6 +1371,7 @@ def install(
     skip_version_check: bool = False,
     otel_url: str | None = None,
     otel_local: bool = False,
+    otel_collector_http_url: str | None = None,
     infra_url: str = DF_INFRA_URL,
     infra_api_key: str | None = None,
     docker_network: str = DF_INFRA_DOCKER_NETWORK,
@@ -1404,6 +1411,12 @@ def install(
     if otel_local and otel_url:
         echo.error("--otel-local and --otel-url are mutually exclusive; pass only one.")
         raise typer.Exit(1)
+    if otel_local and otel_collector_http_url:
+        echo.error(
+            "--otel-local and --otel-collector-http-url are mutually exclusive; "
+            "the local collector always uses its own OTLP/HTTP url."
+        )
+        raise typer.Exit(1)
 
     echo.info("Installing DeepFellow Server.")
 
@@ -1424,6 +1437,7 @@ def install(
         port=port,
         otel_url=otel_url,
         otel_local=otel_local,
+        otel_collector_http_url=otel_collector_http_url,
         infra_url=infra_url,
         infra_api_key=infra_api_key,
         docker_network=docker_network,

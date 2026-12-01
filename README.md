@@ -177,6 +177,39 @@ deepfellow server env set                            # Set / unset env variable
 deepfellow server uninstall                          # Full removal
 ```
 
+#### OpenTelemetry
+
+`server install` sends the server's own telemetry to an OpenTelemetry collector over OTLP/gRPC (`--otel-url`), or installs a local collector (`--otel-local`). The server also forwards telemetry of other applications (e.g. DeepFellow Workspace) to the collector over OTLP/HTTP and adds the ID of the project that sent it in the `X-DF-Project-Id` header.
+
+- **Local collector:** configured by the CLI. The server forwards to `http://otel-collector:4318`, and the project ID ends up in the `df.project.id` attribute of every span and log record.
+- **External collector:** pass its OTLP/HTTP url with `--otel-collector-http-url` (or answer the prompt), e.g. `--otel-collector-http-url https://otel.example.com:4318`. Without it, the server forwards to its default `http://otel-collector:4318`, which doesn't exist without the local collector, so `/otel/traces` and `/otel/logs` return 502. To keep the project ID, set up the collector yourself:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        include_metadata: true   # keep request headers as client metadata
+processors:
+  attributes/df-project:
+    actions:
+      - key: df.project.id
+        from_context: metadata.x-df-project-id
+        action: insert
+  batch: {}
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/df-project, batch]   # before `batch` - `batch` drops client metadata
+      exporters: [...]
+    logs:
+      receivers: [otlp]
+      processors: [attributes/df-project, batch]
+      exporters: [...]
+```
+
 ## Configuration
 
 All state lives in `~/.deepfellow/` — env files, Docker Compose configs, secrets, and model storage. Use `deepfellow infra info` or `deepfellow server info` to inspect current settings, or `env set` to modify them. See [Installation docs](https://docs.deepfellow.ai/docs/installation#envs) for the full list of environment variables.

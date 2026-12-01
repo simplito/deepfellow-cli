@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `server install` gives the server the OTLP/HTTP url of the OTel collector, so it can forward telemetry of other applications (e.g. DeepFellow Workspace). The local collector is set automatically; for an external one pass `--otel-collector-http-url` or answer the prompt
+- The local OTel collector tags forwarded telemetry with the project that sent it (`df.project.id`)
+
+### Changed
+
+- The local OTel collector no longer overwrites `environment` and `service.version` with hardcoded values
+- Existing installations keep their collector configuration until `server install` is run again
+
 ### Fixed
 
 - `suite install` gives Workspace the Server URL without `/v1`, so creating a Knowledge Base no longer fails with 405

@@ -16,6 +16,7 @@ from deepfellow.common.config import dict_to_env
 from deepfellow.common.defaults import (
     ALLOWED_VECTOR_DB_TYPES,
     DEFAULT_NIGHTSHIFT_MODE,
+    DEFAULT_OTEL_HTTP_URL,
     DEFAULT_OTEL_URL,
     DEFAULT_VECTOR_DATABASE,
     DEFAULT_VECTOR_DATABASE_TYPE,
@@ -581,8 +582,55 @@ class OtelConfig:
     config already resolved earlier) could otherwise silently lose."""
 
 
+def ask_otel_collector_http_url(original_env: dict[str, Any]) -> str | None:
+    """Ask for the OTLP/HTTP URL of an external Open Telemetry collector.
+
+    The DeepFellow Server forwards telemetry of other applications (e.g. DeepFellow Workspace) there.
+    The question is optional: declining it leaves the server on its default `http://otel-collector:4318`, which
+    only exists with a local collector, so its `/otel/*` proxy returns 502.
+
+    Args:
+        original_env: The prior install's .env content, if any.
+
+    Returns:
+        The OTLP/HTTP URL, or `None` if the user declined.
+    """
+    previous = original_env.get("df_otel_exporter_otlp_http_endpoint")
+    # The local collector's URL is no default for an external one.
+    previous = str(previous) if previous and previous != DEFAULT_OTEL_HTTP_URL else None
+    if not echo.confirm(
+        "Do you want DeepFellow Server to forward telemetry of other applications (e.g. DeepFellow Workspace) "
+        "to your Open Telemetry server over OTLP/HTTP?",
+        default=previous is not None,
+        ignore_yes=True,
+    ):
+        return None
+    return str(
+        echo.prompt_until_valid(
+            "Provide the OTLP/HTTP url of your Open Telemetry server", validation=validate_url, default=previous
+        )
+    )
+
+
+def _otel_collector_http_envs(
+    local_collector: bool, otel_collector_http_url: str | None, original_env: dict[str, Any]
+) -> dict[str, str]:
+    """Resolve `DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT`: the local collector's own url, or the external one's if any."""
+    if local_collector:
+        if otel_collector_http_url:
+            echo.warning("--otel-collector-http-url is ignored: the local collector is used.")
+        return {"DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT": DEFAULT_OTEL_HTTP_URL}
+    if otel_collector_http_url := otel_collector_http_url or ask_otel_collector_http_url(original_env):
+        return {"DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT": otel_collector_http_url}
+    return {}
+
+
 def configure_otel(
-    directory: Path, otel_url: str | None, original_env: dict[str, Any] | None, otel_local: bool = False
+    directory: Path,
+    otel_url: str | None,
+    original_env: dict[str, Any] | None,
+    otel_local: bool = False,
+    otel_collector_http_url: str | None = None,
 ) -> OtelConfig:
     """Configure Open Telemetry.
 
@@ -592,9 +640,13 @@ def configure_otel(
     Elasticsearch" path, but the prompts are skipped. Mutual exclusion with ``otel_url`` is
     enforced by the caller (``install()``); when ``otel_local`` is set, ``otel_url`` is ignored.
 
+    ``DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT`` tells the server where to forward telemetry of other
+    applications. A local collector always gets its own OTLP/HTTP URL. An external one gets
+    ``otel_collector_http_url`` or, if not given, the answer to an optional question.
+
     Raises:
-        typer.BadParameter: If ``otel_url`` is given directly (not via the interactive prompt,
-            which validates it itself) and is not a valid URL.
+        typer.BadParameter: If ``otel_url`` or ``otel_collector_http_url`` is given directly (not via
+            the interactive prompt, which validates it itself) and is not a valid URL.
     """
     original_env = original_env or {}
     docker_compose = {}
@@ -603,12 +655,18 @@ def configure_otel(
 
     if otel_url:
         validate_url(otel_url)
+    if otel_collector_http_url:
+        validate_url(otel_collector_http_url)
 
     config_file: Path = directory / "otel-collector-config.yaml"
 
     if otel_local:
         return OtelConfig(
-            envs={"DF_OTEL_EXPORTER_OTLP_ENDPOINT": DEFAULT_OTEL_URL, "DF_OTEL_TRACING_ENABLED": "true"},
+            envs={
+                "DF_OTEL_EXPORTER_OTLP_ENDPOINT": DEFAULT_OTEL_URL,
+                "DF_OTEL_TRACING_ENABLED": "true",
+                **_otel_collector_http_envs(True, otel_collector_http_url, original_env),
+            },
             docker_compose=DOCKER_COMPOSE_OTEL_COLLECTOR,
             collector_config=deepcopy(OTEL_COLLECTOR_CONFIG_DEBUG_ONLY),
         )
@@ -653,7 +711,14 @@ def configure_otel(
                 otel_config = deepcopy(OTEL_COLLECTOR_CONFIG_DEBUG_ONLY)
             collector_config = otel_config
 
-    envs = {"DF_OTEL_EXPORTER_OTLP_ENDPOINT": otel_url, "DF_OTEL_TRACING_ENABLED": "true"} if otel_url else {}
+    if otel_url:
+        envs = {
+            "DF_OTEL_EXPORTER_OTLP_ENDPOINT": otel_url,
+            "DF_OTEL_TRACING_ENABLED": "true",
+            **_otel_collector_http_envs(bool(docker_compose), otel_collector_http_url, original_env),
+        }
+    elif otel_collector_http_url:
+        echo.warning("--otel-collector-http-url is ignored: Open Telemetry is not configured.")
 
     return OtelConfig(
         envs=envs,

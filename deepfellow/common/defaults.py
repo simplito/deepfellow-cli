@@ -604,6 +604,8 @@ DOCKER_COMPOSE_NIGHTSHIFT: dict[str, Any] = {
 }
 
 DEFAULT_OTEL_URL = "http://otel-collector:4317"
+# OTLP/HTTP endpoint of the local collector. The server forwards telemetry of other applications here.
+DEFAULT_OTEL_HTTP_URL = "http://otel-collector:4318"
 
 DOCKER_COMPOSE_OTEL_COLLECTOR = {
     "otel-collector": {
@@ -631,6 +633,17 @@ DOCKER_COMPOSE_OTEL_COLLECTOR = {
     }
 }
 
+# Tags telemetry forwarded by the DeepFellow Server's `/otel/*` proxy with the project that sent it. The server
+# passes the project ID in the `X-DF-Project-Id` header; the OTLP HTTP receiver keeps it as client metadata
+# (`include_metadata: true`) and this processor copies it into the `df.project.id` attribute. It must run before
+# `batch`, which drops client metadata. Telemetry without the header (e.g. the server's own) is left untouched.
+OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME = "attributes/df-project"
+OTEL_COLLECTOR_PROJECT_ID_PROCESSOR = {
+    "actions": [
+        {"key": "df.project.id", "from_context": "metadata.x-df-project-id", "action": "insert"},
+    ],
+}
+
 OTEL_COLLECTOR_CONFIG = {
     "receivers": {
         "otlp": {
@@ -640,6 +653,8 @@ OTEL_COLLECTOR_CONFIG = {
                 },
                 "http": {
                     "endpoint": "0.0.0.0:4318",
+                    # Keeps request headers as client metadata - see OTEL_COLLECTOR_PROJECT_ID_PROCESSOR.
+                    "include_metadata": True,
                 },
             },
         },
@@ -673,19 +688,14 @@ OTEL_COLLECTOR_CONFIG = {
             "send_batch_size": 512,
             "send_batch_max_size": 1024,
         },
-        "resource": {
-            "attributes": [
-                {"key": "environment", "value": "testing", "action": "upsert"},
-                {"key": "service.version", "value": "1.2.3", "action": "upsert"},
-            ],
-        },
+        OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME: OTEL_COLLECTOR_PROJECT_ID_PROCESSOR,
     },
     "service": {
         "extensions": ["basicauth"],
         "pipelines": {
             "traces": {
                 "receivers": ["otlp"],
-                "processors": ["memory_limiter", "batch", "resource"],
+                "processors": ["memory_limiter", OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME, "batch"],
                 "exporters": ["debug", "elasticsearch"],
             },
             "metrics": {
@@ -695,7 +705,7 @@ OTEL_COLLECTOR_CONFIG = {
             },
             "logs": {
                 "receivers": ["otlp"],
-                "processors": ["memory_limiter", "batch"],
+                "processors": ["memory_limiter", OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME, "batch"],
                 "exporters": ["debug", "elasticsearch"],
             },
         },
@@ -711,6 +721,8 @@ OTEL_COLLECTOR_CONFIG_DEBUG_ONLY = {
                 },
                 "http": {
                     "endpoint": "0.0.0.0:4318",
+                    # Keeps request headers as client metadata - see OTEL_COLLECTOR_PROJECT_ID_PROCESSOR.
+                    "include_metadata": True,
                 },
             },
         },
@@ -730,18 +742,13 @@ OTEL_COLLECTOR_CONFIG_DEBUG_ONLY = {
             "send_batch_size": 512,
             "send_batch_max_size": 1024,
         },
-        "resource": {
-            "attributes": [
-                {"key": "environment", "value": "testing", "action": "upsert"},
-                {"key": "service.version", "value": "1.2.3", "action": "upsert"},
-            ],
-        },
+        OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME: OTEL_COLLECTOR_PROJECT_ID_PROCESSOR,
     },
     "service": {
         "pipelines": {
             "traces": {
                 "receivers": ["otlp"],
-                "processors": ["memory_limiter", "batch", "resource"],
+                "processors": ["memory_limiter", OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME, "batch"],
                 "exporters": ["debug"],
             },
             "metrics": {
@@ -751,7 +758,7 @@ OTEL_COLLECTOR_CONFIG_DEBUG_ONLY = {
             },
             "logs": {
                 "receivers": ["otlp"],
-                "processors": ["memory_limiter", "batch"],
+                "processors": ["memory_limiter", OTEL_COLLECTOR_PROJECT_ID_PROCESSOR_NAME, "batch"],
                 "exporters": ["debug"],
             },
         },
