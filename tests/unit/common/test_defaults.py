@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
 import json
+from typing import Any
+
+import pytest
 
 from deepfellow.common.defaults import (
     DOCKER_COMPOSE_INFRA,
     DOCKER_COMPOSE_SERVER_BASE_ENVS,
     MONGO_REPLICA_SET,
+    OTEL_COLLECTOR_CONFIG,
+    OTEL_COLLECTOR_CONFIG_DEBUG_ONLY,
     SSL_CERT_FILE_ENV,
     mongo_replica_set_service,
 )
@@ -70,3 +75,31 @@ def test_docker_compose_infra_environment_contains_ssl_cert_file() -> None:
 
 def test_docker_compose_server_base_envs_contains_ssl_cert_file() -> None:
     assert SSL_CERT_FILE_ENV in DOCKER_COMPOSE_SERVER_BASE_ENVS
+
+
+OTEL_COLLECTOR_CONFIGS = pytest.mark.parametrize(
+    "config", [OTEL_COLLECTOR_CONFIG, OTEL_COLLECTOR_CONFIG_DEBUG_ONLY], ids=("elasticsearch", "debug_only")
+)
+
+
+@OTEL_COLLECTOR_CONFIGS
+def test_otel_collector_config_http_receiver_includes_metadata(config: dict[str, Any]) -> None:
+    assert config["receivers"]["otlp"]["protocols"]["http"]["include_metadata"] is True
+
+
+@OTEL_COLLECTOR_CONFIGS
+def test_otel_collector_config_processors_only_copy_project_id(config: dict[str, Any]) -> None:
+    assert "resource" not in config["processors"]
+    assert config["processors"]["attributes/df-project"] == {
+        "actions": [
+            {"key": "df.project.id", "from_context": "metadata.x-df-project-id", "action": "insert"},
+        ],
+    }
+
+
+@OTEL_COLLECTOR_CONFIGS
+@pytest.mark.parametrize("pipeline", ["traces", "logs"])
+def test_otel_collector_config_project_id_set_before_batch(config: dict[str, Any], pipeline: str) -> None:
+    processors = config["service"]["pipelines"][pipeline]["processors"]
+
+    assert processors.index("attributes/df-project") < processors.index("batch")

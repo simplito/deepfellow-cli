@@ -162,6 +162,7 @@ def install_kwargs(directory: Path) -> dict[str, Any]:
         "local_image": False,
         "otel_url": None,
         "otel_local": False,
+        "otel_collector_http_url": None,
         "infra_url": "http://infra:8080",
         "infra_api_key": "api-key",
         "docker_network": "deepfellow-network",
@@ -221,6 +222,26 @@ def test_install_otel_local_and_otel_url_are_mutually_exclusive(
 
     assert mock_echo.error.call_count == 1
     assert mock_echo.error.call_args == mock.call("--otel-local and --otel-url are mutually exclusive; pass only one.")
+    assert mock_assert_docker.call_count == 0
+    assert mock_configure_otel.call_count == 0
+    assert mock_ensure_directory.call_count == 0
+
+
+@MOCK_ENSURE_DIRECTORY
+@MOCK_CONFIGURE_OTEL
+@MOCK_ASSERT_DOCKER
+@MOCK_ECHO
+def test_install_otel_local_and_otel_collector_http_url_are_mutually_exclusive(
+    mock_echo, mock_assert_docker, mock_configure_otel, mock_ensure_directory
+):
+    with pytest.raises(InstallError):
+        install(otel_local=True, otel_collector_http_url="http://otel.example.com:4318")
+
+    assert mock_echo.error.call_count == 1
+    assert mock_echo.error.call_args == mock.call(
+        "--otel-local and --otel-collector-http-url are mutually exclusive; "
+        "the local collector always uses its own OTLP/HTTP url."
+    )
     assert mock_assert_docker.call_count == 0
     assert mock_configure_otel.call_count == 0
     assert mock_ensure_directory.call_count == 0
@@ -3526,6 +3547,68 @@ def test_apply_does_not_append_otel_tracing_envs_when_only_one_var_present(
     nightshift_environment = compose_dict["services"]["nightshift"]["environment"]
     assert "DF_OTEL_EXPORTER_OTLP_ENDPOINT=${DF_OTEL_EXPORTER_OTLP_ENDPOINT}" not in nightshift_environment
     assert "DF_OTEL_TRACING_ENABLED=${DF_OTEL_TRACING_ENABLED}" not in nightshift_environment
+
+
+@pytest.mark.parametrize(
+    "tracing_envs",
+    [
+        {"DF_OTEL_TRACING_ENABLED": "true", "DF_OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel:4317"},
+        {},
+    ],
+    ids=("tracing_enabled", "tracing_not_configured"),
+)
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.add_network_to_service")
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_appends_otel_http_endpoint_env_regardless_of_tracing(
+    mock_echo: Mock,
+    mock_save_env: Mock,
+    mock_ensure_network: Mock,
+    mock_add_network: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    tracing_envs: dict[str, str],
+    install_config: InstallConfig,
+) -> None:
+    install_config.otel = OtelConfig(
+        envs={**tracing_envs, "DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT": "http://otel:4318"}, docker_compose={}
+    )
+
+    apply(install_config)
+
+    compose_dict = mock_save_compose.call_args[0][0]
+    environment = compose_dict["services"]["server"]["environment"]
+    assert "DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=${DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT}" in environment
+
+
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.add_network_to_service")
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_does_not_append_otel_http_endpoint_env_when_not_configured(
+    mock_echo: Mock,
+    mock_save_env: Mock,
+    mock_ensure_network: Mock,
+    mock_add_network: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    install_config: InstallConfig,
+) -> None:
+    install_config.otel = OtelConfig(
+        envs={"DF_OTEL_TRACING_ENABLED": "true", "DF_OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel:4317"},
+        docker_compose={},
+    )
+
+    apply(install_config)
+
+    compose_dict = mock_save_compose.call_args[0][0]
+    environment = compose_dict["services"]["server"]["environment"]
+    assert not any(env.startswith("DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=") for env in environment)
 
 
 @mock.patch("deepfellow.server.utils.install.run")

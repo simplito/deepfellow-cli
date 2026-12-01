@@ -11,6 +11,7 @@ import typer
 
 from deepfellow.common.defaults import (
     ALLOWED_VECTOR_DB_TYPES,
+    DEFAULT_OTEL_HTTP_URL,
     DEFAULT_OTEL_URL,
     DEFAULT_VECTOR_DATABASE,
     DEFAULT_VECTOR_DATABASE_TYPE,
@@ -43,6 +44,7 @@ from deepfellow.common.validation import (
 )
 from deepfellow.server.utils.configure import (
     _resolve_mongo_volume_conflict,
+    ask_otel_collector_http_url,
     configure_embedding,
     configure_falkordb,
     configure_graph_models,
@@ -289,12 +291,125 @@ def test_configure_otel_local_run_with_elasticsearch_ignores_previous_traces_ind
 
 @mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
 @mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_otel_url_provided_skips_prompts(mock_echo, mock_load, tmp_directory):
+def test_configure_otel_url_provided_skips_otel_server_prompts(mock_echo, mock_load, tmp_directory):
+    # The only question left is the optional OTLP/HTTP one -> declined
+    mock_echo.confirm.return_value = False
+
     result = configure_otel(tmp_directory, "http://existing-otel:4317", None)
 
-    assert result.envs["DF_OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://existing-otel:4317"
-    assert mock_echo.confirm.call_count == 0
+    assert result.envs == {
+        "DF_OTEL_EXPORTER_OTLP_ENDPOINT": "http://existing-otel:4317",
+        "DF_OTEL_TRACING_ENABLED": "true",
+    }
+    assert mock_echo.confirm.call_count == 1
+    assert mock_echo.prompt_until_valid.call_count == 0
     assert result.collector_config is None
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_external_server_asks_for_collector_http_url(mock_echo, mock_load, tmp_directory):
+    # Confirms: external server ready -> forward telemetry of other applications
+    mock_echo.confirm.side_effect = [True, True]
+    mock_echo.prompt_until_valid.side_effect = ["http://otel.example.com:4317", "http://otel.example.com:4318"]
+
+    result = configure_otel(tmp_directory, None, None)
+
+    assert mock_echo.confirm.call_args_list[1] == mock.call(
+        "Do you want DeepFellow Server to forward telemetry of other applications (e.g. DeepFellow Workspace) "
+        "to your Open Telemetry server over OTLP/HTTP?",
+        default=False,
+        ignore_yes=True,
+    )
+    assert mock_echo.prompt_until_valid.call_args_list[1] == mock.call(
+        "Provide the OTLP/HTTP url of your Open Telemetry server", validation=validate_url, default=None
+    )
+    assert result.envs["DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT"] == "http://otel.example.com:4318"
+    assert result.docker_compose == {}
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_external_server_collector_http_url_declined(mock_echo, mock_load, tmp_directory):
+    # Confirms: external server ready -> do not forward telemetry of other applications
+    mock_echo.confirm.side_effect = [True, False]
+    mock_echo.prompt_until_valid.return_value = "http://otel.example.com:4317"
+
+    result = configure_otel(tmp_directory, None, None)
+
+    assert "DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT" not in result.envs
+    assert mock_echo.prompt_until_valid.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_collector_http_url_provided_skips_prompt(mock_echo, mock_load, tmp_directory):
+    result = configure_otel(
+        tmp_directory, "http://otel.example.com:4317", None, otel_collector_http_url="https://otel.example.com:4318"
+    )
+
+    assert result.envs == {
+        "DF_OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel.example.com:4317",
+        "DF_OTEL_TRACING_ENABLED": "true",
+        "DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT": "https://otel.example.com:4318",
+    }
+    assert mock_echo.confirm.call_count == 0
+    assert mock_echo.prompt_until_valid.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_collector_http_url_provided_directly_is_validated(mock_echo, mock_load, tmp_directory):
+    with pytest.raises(typer.BadParameter):
+        configure_otel(tmp_directory, "http://otel.example.com:4317", None, otel_collector_http_url="not-a-url")
+
+
+@pytest.mark.parametrize(
+    ("previous", "expected_default"),
+    [
+        ("https://otel.example.com:4318", "https://otel.example.com:4318"),
+        (DEFAULT_OTEL_HTTP_URL, None),
+    ],
+    ids=("previous_external_url", "previous_local_url"),
+)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_ask_otel_collector_http_url_defaults_to_previous_external_url(mock_echo, previous, expected_default):
+    mock_echo.confirm.return_value = True
+    mock_echo.prompt_until_valid.return_value = "https://otel.example.com:4318"
+
+    result = ask_otel_collector_http_url({"df_otel_exporter_otlp_http_endpoint": previous})
+
+    assert result == "https://otel.example.com:4318"
+    assert mock_echo.confirm.call_args.kwargs["default"] is (expected_default is not None)
+    assert mock_echo.prompt_until_valid.call_args.kwargs["default"] == expected_default
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_local_run_sets_local_collector_http_url(mock_echo, mock_load, tmp_directory):
+    # Confirms: no external server -> run locally -> no Elasticsearch
+    mock_echo.confirm.side_effect = [False, True, False]
+
+    result = configure_otel(tmp_directory, None, None, otel_collector_http_url="https://otel.example.com:4318")
+
+    assert result.envs["DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT"] == DEFAULT_OTEL_HTTP_URL
+    assert mock_echo.confirm.call_count == 3
+    assert mock_echo.warning.call_args == mock.call(
+        "--otel-collector-http-url is ignored: the local collector is used."
+    )
+
+
+@mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_otel_no_otel_chosen_ignores_collector_http_url(mock_echo, mock_load, tmp_directory):
+    mock_echo.confirm.return_value = False
+
+    result = configure_otel(tmp_directory, None, None, otel_collector_http_url="https://otel.example.com:4318")
+
+    assert result.envs == {}
+    assert mock_echo.warning.call_args == mock.call(
+        "--otel-collector-http-url is ignored: Open Telemetry is not configured."
+    )
 
 
 @mock.patch("deepfellow.server.utils.configure.load_compose_file", return_value={})
@@ -328,6 +443,7 @@ def test_configure_otel_local_flag_skips_prompts_debug_only(mock_echo, mock_load
     assert result.docker_compose == DOCKER_COMPOSE_OTEL_COLLECTOR
     assert result.envs["DF_OTEL_EXPORTER_OTLP_ENDPOINT"] == DEFAULT_OTEL_URL
     assert result.envs["DF_OTEL_TRACING_ENABLED"] == "true"
+    assert result.envs["DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT"] == DEFAULT_OTEL_HTTP_URL
     assert mock_echo.confirm.call_count == 0
     assert mock_echo.prompt_until_valid.call_count == 0
     assert mock_load.call_count == 0

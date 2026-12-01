@@ -90,6 +90,15 @@ def install(
         "--otel-local",
         help="Install a local debug-only OpenTelemetry collector (mutually exclusive with --otel-url).",
     ),
+    otel_collector_http_url: str | None = typer.Option(
+        None,
+        envvar="DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT",
+        help=(
+            "OTLP/HTTP url of the external OpenTelemetry collector (DF_OTEL_EXPORTER_OTLP_HTTP_ENDPOINT). "
+            "The server forwards telemetry of other applications there. Not used with --otel-local."
+        ),
+        callback=validate_url,
+    ),
     infra_url: str = typer.Option(
         DF_INFRA_URL, help="Deepfellow Infra url. Can be docker service url inside network or outside."
     ),
@@ -179,6 +188,7 @@ def install(
             skip_version_check=skip_version_check,
             otel_url=otel_url,
             otel_local=otel_local,
+            otel_collector_http_url=otel_collector_http_url,
             infra_url=infra_url,
             infra_api_key=infra_api_key,
             docker_network=docker_network,
