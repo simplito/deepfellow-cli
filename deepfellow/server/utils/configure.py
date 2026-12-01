@@ -855,12 +855,14 @@ def configure_falkordb(
         FalkorDBConfig: The `DF_GRAPH__*` envs and, for a local FalkorDB, its compose service.
     """
     original_env = original_env or {}
+    original_graph = original_env.get("df_graph")
+    original_graph = original_graph if isinstance(original_graph, dict) else {}
 
     if not should_use_falkordb(falkordb_active):
         return FalkorDBConfig(envs={"DF_GRAPH__ENABLED": "false"}, docker_compose={})
 
     if not is_custom_falkordb(falkordb_url):
-        falkordb_password = falkordb_password or str(original_env.get("df_graph__password") or generate_password(12))
+        falkordb_password = falkordb_password or str(original_graph.get("password") or generate_password(12))
         host, port = _split_falkordb_host_port(DF_FALKORDB_URL)
         echo.info("A default FalkorDB setup is created.")
         return FalkorDBConfig(
@@ -875,8 +877,8 @@ def configure_falkordb(
             docker_compose=DOCKER_COMPOSE_FALKORDB,
         )
 
-    stored_host = original_env.get("df_graph__host")
-    stored_port = original_env.get("df_graph__port", DF_FALKORDB_PORT)
+    stored_host = original_graph.get("host")
+    stored_port = original_graph.get("port", DF_FALKORDB_PORT)
     stored_default = f"{stored_host}:{stored_port}" if stored_host else falkordb_url
     falkordb_url = echo.prompt_until_valid(
         "Provide host:port for FalkorDB e.g. 192.168.1.5:6379",
@@ -892,13 +894,13 @@ def configure_falkordb(
             "DF_GRAPH__ENABLED": "true",
             "DF_GRAPH__HOST": host,
             "DF_GRAPH__PORT": port,
-            "DF_GRAPH__USERNAME": falkordb_username or str(original_env.get("df_graph__username") or ""),
+            "DF_GRAPH__USERNAME": falkordb_username or str(original_graph.get("username") or ""),
             "DF_GRAPH__PASSWORD": echo.prompt_until_valid(
                 "Provide FalkorDB password",
                 validate_truthy,
                 from_args=falkordb_password,
                 original_default="",
-                default=original_env.get("df_graph__password", ""),
+                default=str(original_graph.get("password") or ""),
                 password=True,
             ),
             **configure_graph_models(original_env, embedding_model, embedding_size),
