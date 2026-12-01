@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `suite install` gives Workspace the Server URL without `/v1`, so creating a Knowledge Base no longer fails with 405
 - `workspace install --df-server-url` help and `workspace env info` describe the URL without `/v1`
+- Reinstalling the server offers the stored FalkorDB host, port and password as defaults and keeps the stored username
 
 ## [0.41.0] - 2026-11-25
 

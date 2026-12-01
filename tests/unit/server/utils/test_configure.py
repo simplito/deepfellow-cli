@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 import typer
 
+from deepfellow.common.config import env_to_dict
 from deepfellow.common.defaults import (
     ALLOWED_VECTOR_DB_TYPES,
     DEFAULT_OTEL_HTTP_URL,
@@ -37,6 +38,7 @@ from deepfellow.common.defaults import (
 from deepfellow.common.docker import DockerError
 from deepfellow.common.state import state
 from deepfellow.common.validation import (
+    validate_connection_string,
     validate_rabbitmq_credential,
     validate_truthy,
     validate_url,
@@ -1536,7 +1538,7 @@ def test_configure_falkordb_managed_generates_missing_password(
 def test_configure_falkordb_managed_preserves_existing_password_on_reconfigure(
     mock_echo, mock_should_use_falkordb, mock_is_custom, mock_generate_password, mock_configure_graph_models
 ):
-    original_env = {"df_graph__password": "existing-password"}
+    original_env = {"df_graph": {"password": "existing-password"}}
 
     result = configure_falkordb(True, DF_FALKORDB_URL, "", "", "embed-model", "768", original_env)
 
@@ -1569,6 +1571,68 @@ def test_configure_falkordb_custom_prompts_for_host_port_and_password(
     assert result.docker_compose == {}
     assert mock_echo.prompt_until_valid.call_count == 2
     assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768")
+
+
+@mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
+@mock.patch("deepfellow.server.utils.configure.is_custom_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.should_use_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_falkordb_custom_reuses_stored_settings_on_reconfigure(
+    mock_echo: mock.MagicMock,
+    mock_should_use_falkordb: mock.MagicMock,
+    mock_is_custom: mock.MagicMock,
+    mock_configure_graph_models: mock.MagicMock,
+):
+    mock_echo.prompt_until_valid.side_effect = ["stored-falkordb:1234", "stored-password"]
+    original_env = env_to_dict(
+        {
+            "DF_GRAPH__HOST": "stored-falkordb",
+            "DF_GRAPH__PORT": "1234",
+            "DF_GRAPH__USERNAME": "stored-user",
+            "DF_GRAPH__PASSWORD": "stored-password",
+        }
+    )
+
+    result = configure_falkordb(True, "custom-falkordb:6379", "", "", "embed-model", "768", original_env)
+
+    assert result.envs["DF_GRAPH__USERNAME"] == "stored-user"
+    assert mock_echo.prompt_until_valid.call_args_list == [
+        mock.call(
+            "Provide host:port for FalkorDB e.g. 192.168.1.5:6379",
+            validate_connection_string,
+            from_args="custom-falkordb:6379",
+            original_default=DF_FALKORDB_URL,
+            default="stored-falkordb:1234",
+        ),
+        mock.call(
+            "Provide FalkorDB password",
+            validate_truthy,
+            from_args="",
+            original_default="",
+            default="stored-password",
+            password=True,
+        ),
+    ]
+
+
+@mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
+@mock.patch("deepfellow.server.utils.configure.generate_password")
+@mock.patch("deepfellow.server.utils.configure.is_custom_falkordb", return_value=False)
+@mock.patch("deepfellow.server.utils.configure.should_use_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_falkordb_managed_keeps_numeric_stored_password_from_env_file(
+    mock_echo: mock.MagicMock,
+    mock_should_use_falkordb: mock.MagicMock,
+    mock_is_custom: mock.MagicMock,
+    mock_generate_password: mock.MagicMock,
+    mock_configure_graph_models: mock.MagicMock,
+):
+    original_env = env_to_dict({"DF_GRAPH__PASSWORD": "123456"})
+
+    result = configure_falkordb(True, DF_FALKORDB_URL, "", "", "embed-model", "768", original_env)
+
+    assert result.envs["DF_GRAPH__PASSWORD"] == "123456"
+    assert mock_generate_password.call_count == 0
 
 
 @mock.patch("deepfellow.server.utils.configure.echo")
