@@ -141,11 +141,17 @@ def get_newest_image_tag(hub: str) -> str:
     return f"{hub}:{compatible[0]}"
 
 
-def _image_tag(image: str) -> str | None:
+def image_tag(image: str) -> str | None:
     """Return the tag of an image reference, or `None` if it has none.
 
     A digest (`@sha256:...`) is ignored, and only the last path segment is searched, so the port of a
     registry (`registry:5000/df/infra`) isn't mistaken for a tag.
+
+    Args:
+        image: Image reference, e.g. `hub.simplito.com/deepfellow/deepfellow-infra:v1.2.3`.
+
+    Returns:
+        The tag, or `None` when the reference has none.
     """
     last_segment = image.partition("@")[0].rpartition("/")[2]
     name, separator, tag = last_segment.partition(":")
@@ -177,7 +183,7 @@ def assert_cli_compatible(component: str, image: str) -> None:
     if cli_parsed is None:
         return
     # Docker pulls by digest and ignores a tag next to it, so the tag says nothing about what runs.
-    tag = None if "@" in image else _image_tag(image)
+    tag = None if "@" in image else image_tag(image)
     component_version = parse_major_minor(tag) if tag else None
     if component_version is None:
         echo.error(
@@ -218,7 +224,7 @@ def require_local_image_tag(
     Raises:
         typer.Exit: If `image` is missing or has no tag.
     """
-    if image is None or _image_tag(image) is None or "@" in image:
+    if image is None or image_tag(image) is None or "@" in image:
         prefix = f"{component}: " if component else ""
         echo.error(
             f"{prefix}`{local_image_flag}` needs an explicit image tag, as a local build can't be matched to a "

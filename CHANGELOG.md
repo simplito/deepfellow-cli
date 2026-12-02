@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ti` command group installs and manages DeepFellow Threat Intelligence (v0.1.0); `deepfellow prune` and `cli uninstall --prune` remove it too
 - `server install` gives the server the OTLP/HTTP url of the OTel collector, so it can forward telemetry of other applications (e.g. DeepFellow Workspace). The local collector is set automatically; for an external one pass `--otel-collector-http-url` or answer the prompt
 - The local OTel collector tags forwarded telemetry with the project that sent it (`df.project.id`)
 

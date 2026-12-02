@@ -12,6 +12,7 @@ from deepfellow.common.defaults import (
     DF_DEEPFELLOW_DIRECTORY,
     DF_INFRA_DIRECTORY,
     DF_SERVER_DIRECTORY,
+    DF_TI_DIRECTORY,
     DF_WORKSPACE_DIRECTORY,
 )
 from deepfellow.common.echo import echo
@@ -67,7 +68,8 @@ def _resolve_prune(prune: bool) -> bool:
         # Opting in to data removal needs an explicit answer or --prune; --yes must not imply it,
         # and must not stall a scripted run on this question either, so it skips it (no pruning).
         do_prune = echo.confirm(
-            "Also remove all DeepFellow data (workspace, infra and server containers, volumes, and files)?",
+            "Also remove all DeepFellow data (threat intelligence, workspace, infra and server containers, volumes, "
+            "and files)?",
             ignore_yes=True,
         )
     if do_prune and not echo.confirm("All DeepFellow data will be permanently deleted. Are you sure?"):
@@ -80,7 +82,8 @@ def uninstall(
     prune: bool = typer.Option(
         False,
         "--prune",
-        help="Also remove all DeepFellow data (workspace, infra and server containers, volumes, and files).",
+        help="Also remove all DeepFellow data (threat intelligence, workspace, infra and server containers, volumes, "
+        "and files).",
     ),
 ) -> None:
     """Uninstall DeepFellow CLI."""
@@ -112,6 +115,11 @@ def uninstall(
             echo.info("Pruning DeepFellow Server...")
             _down_docker_compose(DF_SERVER_DIRECTORY)
             echo.success("DeepFellow Server containers removed.")
+
+        if DF_TI_DIRECTORY.exists():
+            echo.info("Pruning DeepFellow Threat Intelligence...")
+            _down_docker_compose(DF_TI_DIRECTORY)
+            echo.success("DeepFellow Threat Intelligence containers removed.")
 
         if DF_DEEPFELLOW_DIRECTORY.exists():
             echo.info("Removing DeepFellow files...")

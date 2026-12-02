@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
+from collections.abc import Iterator
+from pathlib import Path
 from unittest import mock
 from unittest.mock import Mock
 
@@ -11,6 +13,14 @@ from deepfellow.common.state import state
 from deepfellow.prune import _prune_service, _prune_workspace, prune
 
 _UV_UNINSTALL_CMD = ["uv", "tool", "uninstall", "deepfellow-cli"]
+
+
+@pytest.fixture(autouse=True)
+def ti_directory(tmp_path: Path) -> Iterator[Path]:
+    """Point prune at a missing TI directory, so no test touches the real ~/.deepfellow/ti."""
+    directory = tmp_path / "ti"
+    with mock.patch("deepfellow.prune.DF_TI_DIRECTORY", directory):
+        yield directory
 
 
 @mock.patch("deepfellow.prune.rmtree")
@@ -210,3 +220,40 @@ def test_prune_workspace_keeps_webhook_when_teardown_fails(
         _prune_workspace(directory)
 
     assert mock_remove_webhook.call_count == 0
+
+
+@mock.patch("deepfellow.prune._prune_workspace")
+@mock.patch("deepfellow.prune._prune_service")
+@mock.patch("deepfellow.prune.DF_DEEPFELLOW_DIRECTORY")
+@mock.patch("deepfellow.prune.DF_INFRA_DIRECTORY")
+@mock.patch("deepfellow.prune.get_default_server_directory")
+@mock.patch("deepfellow.prune.echo")
+@mock.patch("deepfellow.prune.run", return_value="ok")
+@mock.patch("deepfellow.prune.resolve_cli_command", return_value=_UV_UNINSTALL_CMD)
+def test_prune_tears_down_users_of_a_service_before_it(
+    mock_resolve: Mock,
+    mock_run: Mock,
+    mock_echo: Mock,
+    mock_server_dir: Mock,
+    mock_infra_dir: Mock,
+    mock_deepfellow_dir: Mock,
+    mock_prune_service: Mock,
+    mock_prune_workspace: Mock,
+    ti_directory: Path,
+) -> None:
+    mock_deepfellow_dir.exists.return_value = False
+    calls = Mock()
+    calls.attach_mock(mock_prune_service, "prune_service")
+    calls.attach_mock(mock_prune_workspace, "prune_workspace")
+    state.yes = True
+
+    prune()
+
+    assert calls.mock_calls == [
+        mock.call.prune_workspace(mock.ANY),
+        mock.call.prune_service("Server", mock_server_dir.return_value),
+        mock.call.prune_service("Threat Intelligence", ti_directory),
+        mock.call.prune_service("Infra", mock_infra_dir),
+    ]
+
+    state.reset()

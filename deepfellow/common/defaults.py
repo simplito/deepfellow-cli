@@ -469,6 +469,18 @@ WORKSPACE_REDIS_SERVICE = "workspace-redis"
 WORKSPACE_MONGO_VOLUME = "workspace-mongo-db"
 WORKSPACE_REDIS_IMAGE = "redis:8.0@sha256:ae471bdc20de180beed36e347d170ec0bdf8faa327959ea1f24692f22b05b955"
 
+DF_TI_DIRECTORY = DF_DEEPFELLOW_DIRECTORY / "ti"
+DF_TI_IMAGE_HUB = "hub.simplito.com/deepfellow/deepfellow-ti"
+# TI is versioned apart from the CLI, so its image is pinned here and a new TI version ships with a CLI release.
+DF_TI_IMAGE = f"{DF_TI_IMAGE_HUB}:v0.1.0"
+DF_TI_PORT = 8421
+DF_TI_CONTAINER_PORT = 8000
+# Also the host name other containers on the infra network reach TI at (e.g. http://ti:8000).
+TI_APP_SERVICE = "ti"
+# Compose prefixes volumes with the project (directory) name, e.g. ti_plugins.
+TI_PLUGINS_VOLUME = "plugins"
+TI_WORKFLOWS_VOLUME = "workflows"
+
 DF_FALKORDB_URL = "falkordb:6379"
 DF_FALKORDB_PORT = 6379
 # Knowledge Graph LLMs set at install - the model the suite template installs on infra.
