@@ -83,7 +83,7 @@ deepfellow infra model install ollama-external gemma3:1b
 ### 3. Set up Server (API & management layer)
 
 ```bash
-deepfellow server install   # interactive — configures MongoDB, Qdrant, DeepFellow Infra connection
+deepfellow server install   # interactive — configures PostgreSQL, Qdrant, DeepFellow Infra connection
 deepfellow server start
 ```
 
@@ -174,8 +174,14 @@ deepfellow server organization create                # Create an organization
 deepfellow server project create                     # Create a project
 deepfellow server api-key create                     # Generate an API key
 deepfellow server env set                            # Set / unset env variable
+deepfellow server database migrate                   # Move a MongoDB install to PostgreSQL (optional until 0.43)
+deepfellow server database rollback                  # Go back to MongoDB after a migration
 deepfellow server uninstall                          # Full removal
 ```
+
+#### Database (MongoDB → PostgreSQL)
+
+`server install` installs new servers on PostgreSQL (a local one, or an external one with `--postgres-url`). Installs still on MongoDB keep working, but MongoDB is deprecated: move the data with `deepfellow server database migrate` when convenient. From 0.43, `deepfellow server update` moves the data as part of the update.
 
 #### OpenTelemetry
 

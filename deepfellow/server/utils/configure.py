@@ -27,17 +27,21 @@ from deepfellow.common.defaults import (
     DF_GRAPH_LLM_MODEL,
     DF_GRAPH_ONTOLOGY_DISCOVERY_LLM_MODEL,
     DF_INFRA_URL,
-    DF_MONGO_DB,
-    DF_MONGO_PORT,
-    DF_MONGO_URL,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_PORT,
+    DF_POSTGRES_URL,
     DF_RABBITMQ_PORT,
     DF_RABBITMQ_URL,
+    DF_SERVER_SNAPSHOT_DIRECTORY,
     DOCKER_COMPOSE_FALKORDB,
     DOCKER_COMPOSE_OTEL_COLLECTOR,
     DOCKER_COMPOSE_RABBITMQ,
     MILVUS_DATABASE,
     OTEL_COLLECTOR_CONFIG,
     OTEL_COLLECTOR_CONFIG_DEBUG_ONLY,
+    POSTGRES_PLACEHOLDER_PASSWORDS,
+    POSTGRES_ROLLBACK_ENV,
+    POSTGRES_WRITTEN_MARKER,
     QDRANT_DATABASE,
     SPARSE_EMBEDDING_MODEL,
     SPARSE_EMBEDDING_SIZE,
@@ -455,120 +459,219 @@ def configure_infra(
     return infra
 
 
-def _resolve_mongo_volume_conflict(directory: Path) -> None:
-    """Let the user choose how to handle a stale Mongo volume before generating new credentials.
+@dataclass
+class DatabaseConfig:
+    """The install's PostgreSQL, as resolved by `server install`."""
 
-    MongoDB only applies MONGO_INITDB_ROOT_* on first init of an empty data directory. If the
-    'mongo' Docker volume survived from an earlier install (e.g. after 'server uninstall', which
-    removes .env but not volumes) while .env itself was lost, the fresh credentials configure_mongo()
-    is about to generate would guarantee a runtime authentication failure, and there is no
-    secondary store to recover the old ones from. Offer the choice explicitly instead of picking
-    for the user: wipe the volume so the new credentials will work, or abort so they can
-    investigate or restore the original .env first. A plain --non-interactive run still aborts by
-    default (echo.confirm can't prompt, so it takes default=False) - only an explicit --yes
-    (which echo.confirm answers automatically) authorizes removing the volume without asking.
+    envs: dict[str, str]
+    """`DF_DB_BACKEND=postgres` and the `DF_POSTGRES_*` envs."""
+    local: bool
+    """Whether PostgreSQL runs as the local `postgres` service of the install."""
+
+
+def kept_volume_credentials_file(volume_name: str, keep_dir: Path | None = None) -> Path:
+    """Return where `server uninstall` keeps the credentials of a data volume a migration or rollback left behind.
+
+    Args:
+        volume_name: The Docker volume's name.
+        keep_dir: Directory of the kept credentials; by default the snapshot directory, which uninstalling keeps.
     """
-    volume_name = resolve_compose_volume_name(directory, "mongo")
+    return (keep_dir or DF_SERVER_SNAPSHOT_DIRECTORY) / f"{volume_name}.env"
+
+
+def _postgres_volume_kept_by_rollback(directory: Path, volume_name: str) -> bool:
+    """Whether the `postgres` volume may hold writes a rollback left behind, rather than a plain earlier install.
+
+    Seen in the install directory (the rollback's `postgres-written` marker or kept settings), or, once
+    `server uninstall` deleted it, in the volume's credentials it saved (`kept_volume_credentials_file()`).
+    """
+    return (
+        (directory / POSTGRES_WRITTEN_MARKER).is_file()
+        or (directory / POSTGRES_ROLLBACK_ENV).is_file()
+        or kept_volume_credentials_file(volume_name).is_file()
+    )
+
+
+def _resolve_postgres_volume_conflict(directory: Path) -> None:
+    """Let the user choose how to handle a stale PostgreSQL volume before generating new credentials.
+
+    The postgres image applies POSTGRES_USER/POSTGRES_PASSWORD only when it initializes an empty data
+    directory - a `postgres` volume left by an earlier install (`server uninstall` keeps volumes) would
+    reject the newly generated credentials. --yes removes it - unless it was kept by a rollback: it may
+    then hold the only copy of what was written to PostgreSQL before it, so --yes doesn't answer and an
+    unattended run aborts.
+    """
+    volume_name = resolve_compose_volume_name(directory, "postgres")
     if volume_name is None or not volume_exists(volume_name):
         return
 
+    kept_by_rollback = _postgres_volume_kept_by_rollback(directory, volume_name)
     echo.warning(
-        f"A MongoDB data volume ('{volume_name}') from a previous install already exists, but no "
+        f"A PostgreSQL data volume ('{volume_name}') from a previous install already exists, but no "
         "matching credentials were found in .env. Generating new credentials without removing "
-        "this volume is guaranteed to cause a MongoDB authentication failure at startup."
+        "this volume is guaranteed to cause a PostgreSQL authentication failure at startup."
     )
-    if not echo.confirm(f"Remove the existing volume '{volume_name}' now so new credentials will work?", default=False):
-        echo.error(
-            f"Installation aborted. Restore the original .env, or remove '{volume_name}' yourself "
-            "and re-run, before trying again."
+    if kept_by_rollback:
+        echo.warning(
+            f"'{volume_name}' was kept after a rollback to MongoDB and may hold the only copy of what was written "
+            f"to PostgreSQL before it (its credentials: {kept_volume_credentials_file(volume_name).as_posix()})."
         )
+    if not echo.confirm(
+        f"Remove the existing volume '{volume_name}' now so new credentials will work?",
+        default=False,
+        ignore_yes=kept_by_rollback,
+    ):
+        echo.error(f"Aborted. Restore the original .env, or remove '{volume_name}' yourself, then try again.")
         raise typer.Exit(1)
 
     try:
         remove_volume(volume_name)
     except DockerError as exc:
-        echo.error(f"Failed to remove stale MongoDB volume '{volume_name}': {exc}")
+        echo.error(f"Failed to remove stale PostgreSQL volume '{volume_name}': {exc}")
         reraise_if_debug(exc)
 
 
-def configure_mongo(
+def _refuse_credentials_change(
+    directory: Path,
+    existing_user: str,
+    existing_password: str,
+    user: str,
+    password: str,
+    existing_db: str = "",
+    db: str = "",
+) -> None:
+    """Refuse new credentials or database name for a local PostgreSQL whose volume was initialized with others.
+
+    The postgres image applies POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB only to an empty data
+    directory, so new credentials would fail to authenticate and a new database wouldn't exist - and
+    once written, they'd replace the only record of what the volume holds (e.g. in `postgres-rollback.env`).
+
+    Raises:
+        typer.BadParameter: If the volume exists and `user`, `password` or `db` differs from the existing one.
+    """
+    changed = (
+        (password and password != existing_password)
+        or (user and existing_user and user != existing_user)
+        or (db and existing_db and db != existing_db)
+    )
+    if not changed:
+        return
+    volume_name = resolve_compose_volume_name(directory, "postgres")
+    if volume_name is None or not volume_exists(volume_name):
+        return
+    raise typer.BadParameter(
+        f"The PostgreSQL data volume '{volume_name}' was created with other settings than the given "
+        "--postgres-username/--postgres-password/--postgres-database-name. Omit them to reuse the existing ones, "
+        f"or remove the volume (`docker volume rm {volume_name}`) if its data is no longer needed."
+    )
+
+
+def _validate_postgres_password(value: str) -> str:
+    """Reject a password DeepFellow Server refuses to start with.
+
+    Raises:
+        typer.BadParameter: If `value` is empty or a known placeholder.
+    """
+    if value in POSTGRES_PLACEHOLDER_PASSWORDS:
+        raise typer.BadParameter("PostgreSQL password is empty or a placeholder DeepFellow Server refuses.")
+    return value
+
+
+def configure_postgres(
     directory: Path,
     custom: bool,
-    mongo_user: str,
-    mongo_password: str,
-    mongo_url: str = DF_MONGO_URL,
-    mongo_db: str = DF_MONGO_DB,
+    postgres_user: str,
+    postgres_password: str,
+    postgres_url: str = DF_POSTGRES_URL,
+    postgres_db: str = DF_POSTGRES_DB,
     original_env: dict[str, Any] | None = None,
-    mongo_port: int = DF_MONGO_PORT,
+    postgres_port: int = DF_POSTGRES_PORT,
 ) -> dict[str, str]:
-    """Collect info about MongoDB."""
-    original_env = original_env or {}
-    mongo_config = {
-        "DF_MONGO_URL": mongo_url,
-        "DF_MONGO_USER": mongo_user,
-        "DF_MONGO_PASSWORD": mongo_password,
-        "DF_MONGO_DB": mongo_db,
-    }
-    if custom:
-        mongo_config["DF_MONGO_USER"] = echo.prompt_until_valid(
-            "Provide username for MongoDB",
-            validate_truthy,
-            from_args=mongo_user,
-            original_default="",
-            default=original_env.get("df_mongo_user"),
-        )
-        mongo_config["DF_MONGO_PASSWORD"] = echo.prompt_until_valid(
-            "Provide password for MongoDB",
-            validate_truthy,
-            from_args=mongo_password,
-            original_default="",
-            default=original_env.get("df_mongo_password"),
-            password=True,
-        )
-        mongo_config["DF_MONGO_DB"] = echo.prompt_until_valid(
-            "Provide database name for MongoDB",
-            validate_truthy,
-            from_args=mongo_db,
-            original_default=DF_MONGO_DB,
-            default=original_env.get("df_mongo_db"),
-        )
-        mongo_config["DF_MONGO_URL"] = echo.prompt_until_valid(
-            "Provide host:port for MongoDB e.g. 192.168.1.5:27017",
-            validate_connection_string,
-            from_args=mongo_url,
-            original_default=DF_MONGO_URL,
-            default=original_env.get("df_mongo_url"),
-        )
-    else:
-        # Preserve existing admin credentials on reconfigure; on a fresh install with none to
-        # preserve, check first for a stale Mongo volume that would reject freshly generated ones
-        # (may prompt to remove it, or abort - see _resolve_mongo_volume_conflict).
-        existing_admin_user = original_env.get("df_mongo_initdb_root_username")
-        existing_admin_password = original_env.get("df_mongo_initdb_root_password")
-        if not existing_admin_user or not existing_admin_password:
-            _resolve_mongo_volume_conflict(directory)
+    """Collect the `DF_POSTGRES_*` settings of a local or an external PostgreSQL.
 
-        mongo_admin_user = existing_admin_user or generate_password(12)
-        mongo_admin_password = existing_admin_password or generate_password(24)
-        mongo_config |= {
-            "DF_MONGO_INITDB_ROOT_USERNAME": mongo_admin_user,
-            "DF_MONGO_INITDB_ROOT_PASSWORD": mongo_admin_password,
+    A local PostgreSQL keeps the credentials of a previous install and generates the missing ones
+    (never a placeholder password); before generating a password it checks for a stale `postgres`
+    volume that would reject it. An external one prompts for whatever wasn't given.
+
+    Args:
+        directory: The server install directory.
+        custom: Whether an external PostgreSQL is used instead of a local `postgres` service.
+        postgres_user: Requested username, empty to reuse, generate or prompt for one.
+        postgres_password: Requested password, empty to reuse, generate or prompt for one.
+        postgres_url: Requested `host:port`.
+        postgres_db: Requested database name.
+        original_env: The prior install's `.env` content, if any.
+        postgres_port: Host port to publish a local PostgreSQL on.
+
+    Returns:
+        The `DF_POSTGRES_*` envs.
+
+    Raises:
+        typer.BadParameter: If a given password is a placeholder the server refuses, or the given
+            credentials differ from those an existing local `postgres` volume was created with.
+        typer.Exit: If a stale `postgres` volume is found and the operator doesn't remove it.
+    """
+    original_env = original_env or {}
+    if postgres_password:
+        _validate_postgres_password(postgres_password)
+
+    if custom:
+        return {
+            "DF_POSTGRES_URL": echo.prompt_until_valid(
+                "Provide host:port for PostgreSQL e.g. 192.168.1.5:5432",
+                validate_connection_string,
+                from_args=postgres_url,
+                original_default=DF_POSTGRES_URL,
+                default=original_env.get("df_postgres_url"),
+            ),
+            "DF_POSTGRES_USER": echo.prompt_until_valid(
+                "Provide username for PostgreSQL",
+                validate_truthy,
+                from_args=postgres_user,
+                original_default="",
+                default=original_env.get("df_postgres_user"),
+            ),
+            "DF_POSTGRES_PASSWORD": echo.prompt_until_valid(
+                "Provide password for PostgreSQL",
+                _validate_postgres_password,
+                from_args=postgres_password,
+                original_default="",
+                default=original_env.get("df_postgres_password"),
+                password=True,
+            ),
+            "DF_POSTGRES_DB": echo.prompt_until_valid(
+                "Provide database name for PostgreSQL",
+                validate_truthy,
+                from_args=postgres_db,
+                original_default=DF_POSTGRES_DB,
+                default=original_env.get("df_postgres_db"),
+            ),
         }
 
-        if not mongo_user:
-            mongo_config["DF_MONGO_USER"] = original_env.get("df_mongo_user") or generate_password(8)
-        if not mongo_password:
-            mongo_config["DF_MONGO_PASSWORD"] = original_env.get("df_mongo_password") or generate_password(12)
+    existing_password = str(original_env.get("df_postgres_password") or "")
+    if existing_password in POSTGRES_PLACEHOLDER_PASSWORDS:
+        existing_password = ""
+    existing_user = str(original_env.get("df_postgres_user") or "")
+    existing_db = str(original_env.get("df_postgres_db") or "")
+    # The default stands for "not given": a database name kept from before wins over it.
+    requested_db = postgres_db if postgres_db != DF_POSTGRES_DB else ""
+    if not existing_password:
+        # Also with a given password: a volume of unknown credentials rejects it just the same.
+        _resolve_postgres_volume_conflict(directory)
+    else:
+        _refuse_credentials_change(
+            directory, existing_user, existing_password, postgres_user, postgres_password, existing_db, requested_db
+        )
 
-        mongo_config["DF_MONGO_PORT"] = str(mongo_port)
-
-        # `init-mongo.sh` itself is written by apply() (from `custom_mongo_db_server=False` alone,
-        # the same signal apply() already uses to add the Mongo compose service) - not here, so
-        # that resolving config has no filesystem side effect a self-healing repair (which skips
-        # a config already resolved earlier) could otherwise silently lose. See MONGO_DB_INIT_SH.
-        echo.info("A default MongoDB setup is created.")
-
-    return mongo_config
+    echo.info("A default PostgreSQL setup is created.")
+    return {
+        "DF_POSTGRES_URL": DF_POSTGRES_URL,
+        # Lowercase: an unquoted role name in psql is folded to lowercase.
+        "DF_POSTGRES_USER": postgres_user or existing_user or f"df{generate_password(8).lower()}",
+        "DF_POSTGRES_PASSWORD": postgres_password or existing_password or generate_password(24),
+        "DF_POSTGRES_DB": requested_db or existing_db or DF_POSTGRES_DB,
+        "DF_POSTGRES_PORT": str(postgres_port),
+    }
 
 
 @dataclass

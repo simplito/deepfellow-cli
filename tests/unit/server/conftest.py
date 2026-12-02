@@ -7,6 +7,10 @@ from unittest import mock
 
 import pytest
 
+from deepfellow.common.config import save_env_file
+from deepfellow.common.defaults import DOCKER_COMPOSE_MONGO_DB
+from deepfellow.common.docker import save_compose_file
+
 
 @pytest.fixture(autouse=True)
 def server_storage_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -41,3 +45,48 @@ def mock_write_ca_trust_bundle() -> Iterator[mock.MagicMock]:
     """
     with mock.patch("deepfellow.server.utils.install.write_ca_trust_bundle") as mock_write:
         yield mock_write
+
+
+MONGO_INSTALL_ENV = {
+    "DF_INFRA_DOCKER_SUBNET": "deepfellow-test-net",
+    "DF_MONGO_URL": "mongo:27017",
+    "DF_MONGO_USER": "app-user",
+    "DF_MONGO_PASSWORD": "app-password",
+    "DF_MONGO_DB": "deepfellow",
+    "DF_MONGO_PORT": "27017",
+    "DF_MONGO_INITDB_ROOT_USERNAME": "root-user",
+    "DF_MONGO_INITDB_ROOT_PASSWORD": "root-password",
+}
+
+
+@pytest.fixture
+def mongo_install(tmp_path: Path) -> Path:
+    """A server install on a local MongoDB from before the backend choice (no `DF_DB_BACKEND`), as files only."""
+    directory = tmp_path / "install"
+    directory.mkdir()
+    save_env_file(directory / ".env", MONGO_INSTALL_ENV, quiet=True)
+    server_envs = [
+        "DF_LOG_LEVEL=${DF_LOG_LEVEL}",
+        "DF_MONGO_URL=${DF_MONGO_URL}",
+        "DF_MONGO_USER=${DF_MONGO_USER}",
+        "DF_MONGO_PASSWORD=${DF_MONGO_PASSWORD}",
+        "DF_MONGO_DB=${DF_MONGO_DB}",
+    ]
+    server = {
+        "image": "${DF_SERVER_IMAGE}",
+        "environment": server_envs,
+        "depends_on": {"mongo": {"condition": "service_healthy"}, "rabbitmq": {"condition": "service_healthy"}},
+        "networks": ["deepfellow-test-net"],
+    }
+    compose = {
+        "services": {
+            **DOCKER_COMPOSE_MONGO_DB,
+            "server": server,
+            "nightshift": {**server, "environment": [*server_envs]},
+        },
+        "volumes": {"mongo": None, "rabbitmq_data": None},
+        "networks": {"deepfellow-test-net": {"external": True}},
+    }
+    save_compose_file(compose, directory / "compose.yaml", quiet=True)
+    (directory / "init-mongo.sh").write_text("#!/bin/bash\n")
+    return directory

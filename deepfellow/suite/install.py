@@ -15,7 +15,7 @@ from deepfellow.common.defaults import (
     DF_INFRA_DOCKER_NETWORK,
     DF_INFRA_PORT,
     DF_INFRA_STORAGE_DIR,
-    DF_MONGO_PORT,
+    DF_POSTGRES_PORT,
     DF_RABBITMQ_URL,
     DF_SERVER_DIRECTORY,
     DF_SERVER_PORT,
@@ -77,9 +77,9 @@ _EXPLICITLY_PROVIDED_FIELDS = frozenset(
         "server_local_image",
         "server_directory",
         "docker_network",
-        "mongodb_port",
-        "mongodb_username",
-        "mongodb_password",
+        "postgres_port",
+        "postgres_username",
+        "postgres_password",
         "falkordb_active",
         "falkordb_url",
         "falkordb_username",
@@ -221,9 +221,9 @@ def install(
         envvar="DF_INFRA_DOCKER_NETWORK",
         help="The Docker network name shared by infra and server, for container communication.",
     ),
-    mongodb_port: int = typer.Option(DF_MONGO_PORT, help="Host port to publish the local MongoDB on."),
-    mongodb_username: str = typer.Option("", help="Username for MongoDB authentication"),
-    mongodb_password: str = typer.Option("", help="Password for MongoDB authentication"),
+    postgres_port: int = typer.Option(DF_POSTGRES_PORT, help="Host port to publish the local PostgreSQL on."),
+    postgres_username: str = typer.Option("", help="Username for PostgreSQL authentication"),
+    postgres_password: str = typer.Option("", help="Password for PostgreSQL authentication"),
     falkordb_active: bool = typer.Option(False, help="Enable the Knowledge Graph (FalkorDB) instance."),
     falkordb_url: str = typer.Option(DF_FALKORDB_URL, help="The host:port for the FalkorDB instance"),
     falkordb_username: str = typer.Option("", help="Username for FalkorDB authentication"),
@@ -373,7 +373,7 @@ def install(
     created project access to exactly the models the resolved template installed, then installs
     DeepFellow Workspace with that project's API key. The three
     configuration steps resolve and persist every infra, server and Workspace prompt (directory-overwrite
-    decisions, DF_NAME, MongoDB, vector DB, OTel, FalkorDB, the Workspace address, ...) before any of the later,
+    decisions, DF_NAME, PostgreSQL, vector DB, OTel, FalkorDB, the Workspace address, ...) before any of the later,
     apply-only steps run, so all questions are answered once at the start instead of partway
     through a long-running install.
 
@@ -432,9 +432,9 @@ def install(
             skip_version_check=skip_version_check,
             server_directory=server_directory,
             docker_network=docker_network,
-            mongodb_port=mongodb_port,
-            mongodb_username=mongodb_username,
-            mongodb_password=mongodb_password,
+            postgres_port=postgres_port,
+            postgres_username=postgres_username,
+            postgres_password=postgres_password,
             falkordb_active=falkordb_active,
             falkordb_url=falkordb_url,
             falkordb_username=falkordb_username,

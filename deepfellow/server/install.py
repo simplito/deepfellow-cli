@@ -15,9 +15,9 @@ from deepfellow.common.defaults import (
     DF_FALKORDB_URL,
     DF_INFRA_DOCKER_NETWORK,
     DF_INFRA_URL,
-    DF_MONGO_DB,
-    DF_MONGO_PORT,
-    DF_MONGO_URL,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_PORT,
+    DF_POSTGRES_URL,
     DF_RABBITMQ_URL,
     DF_SERVER_PORT,
     MILVUS_DATABASE,
@@ -33,6 +33,7 @@ from deepfellow.server.utils.options import directory_option, set_default_server
 from deepfellow.server.utils.templates import BUILTIN_TEMPLATES
 
 app = typer.Typer()
+
 
 _TEMPLATE_HELP = (
     "Built-in template name or path to a YAML template file.\n\n"
@@ -106,11 +107,13 @@ def install(
     docker_network: str = typer.Option(
         DF_INFRA_DOCKER_NETWORK, help="The Docker network name for container communication"
     ),
-    mongodb_url: str = typer.Option(DF_MONGO_URL, help="The connection URL for the MongoDB instance"),
-    mongodb_port: int = typer.Option(DF_MONGO_PORT, help="Host port to publish the local MongoDB on."),
-    mongodb_database_name: str = typer.Option(DF_MONGO_DB, help="The name of the MongoDB database to use"),
-    mongodb_username: str = typer.Option("", help="Username for MongoDB authentication"),
-    mongodb_password: str = typer.Option("", help="Password for MongoDB authentication"),
+    postgres_url: str = typer.Option(
+        DF_POSTGRES_URL, help="host:port of an external PostgreSQL. Default: a local one is installed."
+    ),
+    postgres_port: int = typer.Option(DF_POSTGRES_PORT, help="Host port to publish the local PostgreSQL on."),
+    postgres_database_name: str = typer.Option(DF_POSTGRES_DB, help="The name of the PostgreSQL database to use"),
+    postgres_username: str = typer.Option("", help="Username for PostgreSQL authentication"),
+    postgres_password: str = typer.Option("", help="Password for PostgreSQL authentication"),
     vectordb_active: bool = typer.Option(
         bool(DEFAULT_VECTOR_DATABASE["provider"]["active"]), help="Enable to use a vector database instance"
     ),
@@ -192,11 +195,6 @@ def install(
             infra_url=infra_url,
             infra_api_key=infra_api_key,
             docker_network=docker_network,
-            mongodb_url=mongodb_url,
-            mongodb_port=mongodb_port,
-            mongodb_database_name=mongodb_database_name,
-            mongodb_username=mongodb_username,
-            mongodb_password=mongodb_password,
             vectordb_active=vectordb_active,
             vectordb_type=vectordb_type,
             vectordb_url=vectordb_url,
@@ -224,6 +222,11 @@ def install(
             admin_email=admin_email,
             admin_password=admin_password,
             bind_address=bind_address,
+            postgres_url=postgres_url,
+            postgres_port=postgres_port,
+            postgres_database_name=postgres_database_name,
+            postgres_username=postgres_username,
+            postgres_password=postgres_password,
         )
         set_default_server_directory(directory, force=False)
     except (InstallError, OSError) as exc:

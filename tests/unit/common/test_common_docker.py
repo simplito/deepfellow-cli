@@ -131,14 +131,15 @@ def test_save_compose_file_writes_yaml_content(mock_echo: mock.Mock, temp_compos
 
 
 @mock.patch("deepfellow.common.docker.echo")
-@mock.patch.object(Path, "write_text")
-def test_save_compose_file_uses_default_path(mock_write_text: mock.Mock, mock_echo: mock.Mock) -> None:
+@mock.patch("deepfellow.common.docker.write_file_atomically")
+def test_save_compose_file_uses_default_path(mock_write: mock.Mock, mock_echo: mock.Mock) -> None:
     expected = {}
 
     save_compose_file(expected)
 
-    assert mock_write_text.call_count == 1
-    yaml_content = mock_write_text.call_args[0][0]
+    assert mock_write.call_count == 1
+    assert mock_write.call_args.args[0] == Path(DOCKER_COMPOSE_CONFIG_FILENAME)
+    yaml_content = mock_write.call_args.args[1]
     assert yaml.safe_load(yaml_content) == expected
 
     assert mock_echo.info.call_count == 1

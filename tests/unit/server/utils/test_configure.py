@@ -5,6 +5,7 @@
 
 from pathlib import Path
 from unittest import mock
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -23,8 +24,8 @@ from deepfellow.common.defaults import (
     DF_GRAPH_LLM_MODEL,
     DF_GRAPH_ONTOLOGY_DISCOVERY_LLM_MODEL,
     DF_INFRA_URL,
-    DF_MONGO_DB,
-    DF_MONGO_URL,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_URL,
     DF_RABBITMQ_PORT,
     DF_RABBITMQ_URL,
     DOCKER_COMPOSE_FALKORDB,
@@ -45,16 +46,16 @@ from deepfellow.common.validation import (
     validate_username,
 )
 from deepfellow.server.utils.configure import (
-    _resolve_mongo_volume_conflict,
+    _resolve_postgres_volume_conflict,
     ask_otel_collector_http_url,
     configure_embedding,
     configure_falkordb,
     configure_graph_models,
     configure_infra,
     configure_milvus_specific_fields,
-    configure_mongo,
     configure_nightshift,
     configure_otel,
+    configure_postgres,
     configure_vector_db,
     external_rabbitmq_envs,
     is_custom_falkordb,
@@ -1179,253 +1180,6 @@ def test_configure_infra_url_uses_prompt_until_valid_with_validate_url(mock_echo
 
 
 @mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_custom_prompts_all_fields(mock_echo, tmp_directory: Path):
-    mock_echo.prompt_until_valid.side_effect = [
-        "custom-user",
-        "custom-password",
-        "custom-db",
-        "192.168.1.5:27017",
-    ]
-
-    result = configure_mongo(tmp_directory, True, "custom-user", "custom-password")
-
-    assert result == {
-        "DF_MONGO_URL": "192.168.1.5:27017",
-        "DF_MONGO_USER": "custom-user",
-        "DF_MONGO_PASSWORD": "custom-password",
-        "DF_MONGO_DB": "custom-db",
-    }
-    assert mock_echo.prompt_until_valid.call_count == 4
-    assert not (tmp_directory / "init-mongo.sh").exists()
-
-
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value=None)
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_generates_missing_credentials(mock_echo, mock_resolve_volume, tmp_directory: Path):
-    result = configure_mongo(tmp_directory, False, "", "")
-
-    assert result["DF_MONGO_URL"] == DF_MONGO_URL
-    assert result["DF_MONGO_DB"] == DF_MONGO_DB
-    assert result["DF_MONGO_USER"]
-    assert result["DF_MONGO_PASSWORD"]
-    assert result["DF_MONGO_INITDB_ROOT_USERNAME"]
-    assert result["DF_MONGO_INITDB_ROOT_PASSWORD"]
-    assert result["DF_MONGO_PORT"] == "27017"
-    # init-mongo.sh is written by apply(), not here - see tests/unit/server/test_install.py - so that
-    # resolving config has no filesystem side effect a self-healing repair could silently lose.
-    assert not (tmp_directory / "init-mongo.sh").exists()
-    assert mock_echo.info.call_count == 1
-
-
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value=None)
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_preserves_provided_user_and_password(
-    mock_echo, mock_resolve_volume, tmp_directory: Path
-):
-    result = configure_mongo(tmp_directory, False, "given-user", "given-password")
-
-    assert result["DF_MONGO_USER"] == "given-user"
-    assert result["DF_MONGO_PASSWORD"] == "given-password"
-
-
-@mock.patch("deepfellow.server.utils.configure.volume_exists")
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_reuses_existing_admin_credentials(
-    mock_echo, mock_resolve_volume, mock_volume_exists, tmp_directory: Path
-):
-    original_env = {
-        "df_mongo_initdb_root_username": "existing-admin",
-        "df_mongo_initdb_root_password": "existing-admin-password",
-    }
-
-    result = configure_mongo(tmp_directory, False, "", "", original_env=original_env)
-
-    assert result["DF_MONGO_INITDB_ROOT_USERNAME"] == "existing-admin"
-    assert result["DF_MONGO_INITDB_ROOT_PASSWORD"] == "existing-admin-password"
-    # A reconfigure with usable existing credentials must never even attempt volume detection -
-    # if it did (e.g. the guard condition regressed to run unconditionally), this pins that as a
-    # failure instead of silently passing via a swallowed DockerError from real, unmocked docker
-    # calls (the exact class of gap manual end-to-end testing caught elsewhere in this PR).
-    assert mock_resolve_volume.call_count == 0
-    assert mock_volume_exists.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value=None)
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_treats_blank_env_admin_creds_as_missing(
-    mock_echo, mock_resolve_volume, tmp_directory: Path
-):
-    original_env = {
-        "df_mongo_initdb_root_username": "",
-        "df_mongo_initdb_root_password": "",
-    }
-
-    result = configure_mongo(tmp_directory, False, "", "", original_env=original_env)
-
-    assert mock_resolve_volume.call_count == 1
-    assert result["DF_MONGO_INITDB_ROOT_USERNAME"]
-    assert result["DF_MONGO_INITDB_ROOT_PASSWORD"]
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume")
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_raises_when_volume_exists_and_user_declines(
-    mock_echo, mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    mock_echo.confirm.return_value = False
-
-    with pytest.raises(typer.Exit):
-        configure_mongo(tmp_directory, False, "", "")
-
-    assert mock_remove_volume.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume")
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_configure_mongo_default_removes_volume_and_completes_when_user_confirms(
-    mock_echo, mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    mock_echo.confirm.return_value = True
-
-    result = configure_mongo(tmp_directory, False, "", "")
-
-    assert mock_remove_volume.call_count == 1
-    assert mock_remove_volume.call_args == mock.call("server_mongo")
-    assert result["DF_MONGO_URL"] == DF_MONGO_URL
-    assert result["DF_MONGO_DB"] == DF_MONGO_DB
-    assert result["DF_MONGO_USER"]
-    assert result["DF_MONGO_PASSWORD"]
-    assert result["DF_MONGO_INITDB_ROOT_USERNAME"]
-    assert result["DF_MONGO_INITDB_ROOT_PASSWORD"]
-    assert not (tmp_directory / "init-mongo.sh").exists()
-
-
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=False)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_noop_when_volume_name_unresolved(
-    mock_echo, mock_resolve_volume, mock_volume_exists, tmp_directory: Path
-):
-    mock_resolve_volume.return_value = None
-
-    _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_volume_exists.call_count == 0
-    assert mock_echo.warning.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=False)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_noop_when_volume_does_not_exist(
-    mock_echo, mock_resolve_volume, mock_volume_exists, tmp_directory: Path
-):
-    _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_volume_exists.call_count == 1
-    assert mock_volume_exists.call_args == mock.call("server_mongo")
-    assert mock_echo.warning.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume")
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_removes_volume_when_user_confirms(
-    mock_echo, mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    mock_echo.confirm.return_value = True
-
-    _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_echo.warning.call_count == 1
-    assert "server_mongo" in mock_echo.warning.call_args.args[0]
-    assert mock_echo.confirm.call_count == 1
-    # default=False is load-bearing: it's what makes a plain --non-interactive run abort instead
-    # of silently deleting the volume (echo.confirm returns the default without prompting there).
-    assert mock_echo.confirm.call_args == mock.call(
-        "Remove the existing volume 'server_mongo' now so new credentials will work?", default=False
-    )
-    assert mock_remove_volume.call_count == 1
-    assert mock_remove_volume.call_args == mock.call("server_mongo")
-    assert mock_echo.error.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume")
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-def test_resolve_mongo_volume_conflict_aborts_without_prompting_when_non_interactive(
-    mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    # Deliberately does not mock echo: exercises the real echo.confirm, which under
-    # --non-interactive returns its default (False) without ever prompting. This is the actual
-    # safety property _resolve_mongo_volume_conflict's docstring claims - a --non-interactive run
-    # aborts rather than silently deleting the volume - proven here without mocking the choice.
-    state.non_interactive = True
-
-    with pytest.raises(typer.Exit):
-        _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_remove_volume.call_count == 0
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume")
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_raises_when_user_declines_without_removing(
-    mock_echo, mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    mock_echo.confirm.return_value = False
-
-    with pytest.raises(typer.Exit):
-        _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_remove_volume.call_count == 0
-    assert mock_echo.error.call_count == 1
-
-
-@mock.patch("deepfellow.server.utils.configure.remove_volume", side_effect=DockerError("volume in use"))
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_raises_when_removal_fails(
-    mock_echo, mock_resolve_volume, mock_volume_exists, mock_remove_volume, tmp_directory: Path
-):
-    mock_echo.confirm.return_value = True
-
-    with pytest.raises(typer.Exit):
-        _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert mock_echo.error.call_count == 1
-    assert "server_mongo" in mock_echo.error.call_args.args[0]
-
-
-@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
-@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_mongo")
-@mock.patch("deepfellow.server.utils.configure.echo")
-def test_resolve_mongo_volume_conflict_reraises_original_error_in_debug_mode(
-    mock_echo, mock_resolve_volume, mock_volume_exists, tmp_directory: Path
-):
-    state.debug = True
-    mock_echo.confirm.return_value = True
-    removal_error = DockerError("volume in use")
-
-    with (
-        mock.patch("deepfellow.server.utils.configure.remove_volume", side_effect=removal_error),
-        pytest.raises(DockerError) as exc_info,
-    ):
-        _resolve_mongo_volume_conflict(tmp_directory)
-
-    assert exc_info.value is removal_error
-
-
-@mock.patch("deepfellow.server.utils.configure.echo")
 def test_should_use_falkordb_false_when_not_active(mock_echo):
     result = should_use_falkordb(False)
 
@@ -2126,3 +1880,346 @@ def test_configure_otel_yes_flag_does_not_opt_in_to_opentelemetry(mock_ask, mock
     assert result.envs == {}
     assert result.docker_compose == {}
     assert result.collector_config is None
+
+
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value=None)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_generates_credentials(
+    mock_echo: Mock, mock_resolve_volume: Mock, tmp_directory: Path
+) -> None:
+    result = configure_postgres(tmp_directory, False, "", "")
+
+    assert result["DF_POSTGRES_URL"] == DF_POSTGRES_URL
+    assert result["DF_POSTGRES_DB"] == DF_POSTGRES_DB
+    assert result["DF_POSTGRES_PORT"] == "5432"
+    assert result["DF_POSTGRES_USER"] == result["DF_POSTGRES_USER"].lower()
+    assert len(result["DF_POSTGRES_PASSWORD"]) == 24
+    assert mock_resolve_volume.call_args == mock.call(tmp_directory, "postgres")
+
+
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value=None)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_never_uses_placeholder_password(
+    mock_echo: Mock, mock_resolve_volume: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "change-me"}
+
+    result = configure_postgres(tmp_directory, False, "", "", original_env=original_env)
+
+    assert result["DF_POSTGRES_USER"] == "kept-user"
+    assert result["DF_POSTGRES_PASSWORD"] not in ("", "change-me", "secret")
+    assert mock_resolve_volume.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_keeps_existing_credentials(
+    mock_echo: Mock, mock_resolve_volume: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "kept-password", "df_postgres_db": "kept"}
+
+    result = configure_postgres(tmp_directory, False, "", "", original_env=original_env, postgres_db="")
+
+    assert result["DF_POSTGRES_USER"] == "kept-user"
+    assert result["DF_POSTGRES_PASSWORD"] == "kept-password"
+    assert result["DF_POSTGRES_DB"] == "kept"
+    assert mock_resolve_volume.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_refuses_other_password_for_existing_volume(
+    mock_echo: Mock, mock_resolve_volume: Mock, mock_volume_exists: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "kept-password"}
+
+    with pytest.raises(typer.BadParameter, match="server_postgres"):
+        configure_postgres(tmp_directory, False, "", "other-password", original_env=original_env)
+
+    assert mock_volume_exists.call_args == mock.call("server_postgres")
+
+
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_refuses_other_user_for_existing_volume(
+    mock_echo: Mock, mock_resolve_volume: Mock, mock_volume_exists: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "kept-password"}
+
+    with pytest.raises(typer.BadParameter, match="server_postgres"):
+        configure_postgres(tmp_directory, False, "other-user", "", original_env=original_env)
+
+
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_accepts_same_password_for_existing_volume(
+    mock_echo: Mock, mock_resolve_volume: Mock, mock_volume_exists: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "kept-password"}
+
+    result = configure_postgres(tmp_directory, False, "kept-user", "kept-password", original_env=original_env)
+
+    assert result["DF_POSTGRES_PASSWORD"] == "kept-password"
+    assert mock_resolve_volume.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=False)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_accepts_other_password_without_volume(
+    mock_echo: Mock, mock_resolve_volume: Mock, mock_volume_exists: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "kept-user", "df_postgres_password": "kept-password"}
+
+    result = configure_postgres(tmp_directory, False, "", "other-password", original_env=original_env)
+
+    assert result["DF_POSTGRES_PASSWORD"] == "other-password"
+    assert mock_volume_exists.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.configure._resolve_postgres_volume_conflict")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_checks_stale_volume_for_given_password_without_known_credentials(
+    mock_echo: Mock, mock_resolve_conflict: Mock, tmp_directory: Path
+) -> None:
+    result = configure_postgres(tmp_directory, False, "", "given-password")
+
+    assert mock_resolve_conflict.call_args == mock.call(tmp_directory)
+    assert result["DF_POSTGRES_PASSWORD"] == "given-password"
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_rejects_placeholder_password(mock_echo: Mock, tmp_directory: Path) -> None:
+    with pytest.raises(typer.BadParameter, match="placeholder"):
+        configure_postgres(tmp_directory, False, "user", "change-me")
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_external_prompts_all_fields(mock_echo: Mock, tmp_directory: Path) -> None:
+    mock_echo.prompt_until_valid.side_effect = ["db.example:5432", "pg-user", "pg-password", "pg-db"]
+
+    result = configure_postgres(tmp_directory, True, "pg-user", "pg-password", "db.example:5432", "pg-db")
+
+    assert result == {
+        "DF_POSTGRES_URL": "db.example:5432",
+        "DF_POSTGRES_USER": "pg-user",
+        "DF_POSTGRES_PASSWORD": "pg-password",
+        "DF_POSTGRES_DB": "pg-db",
+    }
+    assert mock_echo.prompt_until_valid.call_count == 4
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_aborts_when_user_declines(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    tmp_directory: Path,
+) -> None:
+    mock_echo.confirm.return_value = False
+
+    with pytest.raises(typer.Exit):
+        _resolve_postgres_volume_conflict(tmp_directory)
+
+    assert mock_remove_volume.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_removes_volume_when_user_confirms(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    tmp_directory: Path,
+) -> None:
+    mock_echo.confirm.return_value = True
+
+    _resolve_postgres_volume_conflict(tmp_directory)
+
+    assert mock_remove_volume.call_args == mock.call("server_postgres")
+    # Like its MongoDB twin, --yes answers it for a volume a plain earlier install left (uninstall, install -y).
+    assert mock_echo.confirm.call_args == mock.call(
+        "Remove the existing volume 'server_postgres' now so new credentials will work?",
+        default=False,
+        ignore_yes=False,
+    )
+
+
+@pytest.mark.parametrize("kept_file", ["postgres-written", "postgres-rollback.env"])
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_yes_does_not_answer_for_volume_kept_by_rollback(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    kept_file: str,
+    tmp_directory: Path,
+) -> None:
+    (tmp_directory / kept_file).touch()
+    mock_echo.confirm.return_value = False
+
+    with pytest.raises(typer.Exit):
+        _resolve_postgres_volume_conflict(tmp_directory)
+
+    # The volume may hold the only copy of writes made before a rollback, so --yes doesn't answer.
+    assert mock_echo.confirm.call_args.kwargs == {"default": False, "ignore_yes": True}
+    assert mock_remove_volume.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.DF_SERVER_SNAPSHOT_DIRECTORY")
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_yes_does_not_answer_for_volume_kept_after_uninstall(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    mock_snapshot_dir: Mock,
+    tmp_directory: Path,
+    tmp_path: Path,
+) -> None:
+    keep_dir = tmp_path / "db-snapshots"
+    keep_dir.mkdir()
+    (keep_dir / "server_postgres.env").write_text("DF_POSTGRES_USER=pg\n")
+    mock_snapshot_dir.__truediv__.side_effect = keep_dir.__truediv__
+    mock_echo.confirm.return_value = False
+
+    with pytest.raises(typer.Exit):
+        _resolve_postgres_volume_conflict(tmp_directory)
+
+    assert mock_echo.confirm.call_args.kwargs == {"default": False, "ignore_yes": True}
+    assert mock_remove_volume.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume", side_effect=DockerError("volume in use"))
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_exits_when_removal_fails(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    tmp_directory: Path,
+) -> None:
+    mock_echo.confirm.return_value = True
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_postgres_volume_conflict(tmp_directory)
+
+    assert exc_info.value.exit_code == 1
+    assert isinstance(exc_info.value.__cause__, DockerError)
+    assert mock_remove_volume.call_count == 1
+    assert mock_remove_volume.call_args == mock.call("server_postgres")
+    assert mock_echo.error.call_count == 1
+    assert mock_echo.error.call_args == mock.call(
+        "Failed to remove stale PostgreSQL volume 'server_postgres': volume in use"
+    )
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_resolve_postgres_volume_conflict_reraises_original_error_in_debug_mode(
+    mock_echo: Mock,
+    mock_resolve_volume: Mock,
+    mock_volume_exists: Mock,
+    mock_remove_volume: Mock,
+    tmp_directory: Path,
+) -> None:
+    state.debug = True
+    mock_echo.confirm.return_value = True
+    removal_error = DockerError("volume in use")
+    mock_remove_volume.side_effect = removal_error
+
+    with pytest.raises(DockerError) as exc_info:
+        _resolve_postgres_volume_conflict(tmp_directory)
+
+    assert exc_info.value is removal_error
+    assert mock_echo.error.call_count == 1
+    assert mock_echo.error.call_args == mock.call(
+        "Failed to remove stale PostgreSQL volume 'server_postgres': volume in use"
+    )
+
+
+@mock.patch("deepfellow.server.utils.configure._resolve_postgres_volume_conflict")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_uses_given_database_name(
+    mock_echo: Mock, mock_resolve_conflict: Mock, tmp_directory: Path
+) -> None:
+    result = configure_postgres(tmp_directory, False, "", "", postgres_db="other")
+
+    assert result["DF_POSTGRES_URL"] == "postgres:5432"
+    assert result["DF_POSTGRES_DB"] == "other"
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_keeps_previous_database_name_when_none_given(
+    mock_echo: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "u", "df_postgres_password": "kept-password", "df_postgres_db": "kept-db"}
+
+    result = configure_postgres(tmp_directory, False, "", "", original_env=original_env)
+
+    assert result["DF_POSTGRES_DB"] == "kept-db"
+
+
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_postgres_local_refuses_other_database_name_for_existing_volume(
+    mock_echo: Mock, mock_resolve_volume: Mock, mock_volume_exists: Mock, tmp_directory: Path
+) -> None:
+    original_env = {"df_postgres_user": "u", "df_postgres_password": "kept-password", "df_postgres_db": "kept-db"}
+
+    with pytest.raises(typer.BadParameter, match="--postgres-database-name"):
+        configure_postgres(tmp_directory, False, "", "", postgres_db="other", original_env=original_env)
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+def test_configure_postgres_reinstall_after_uninstall_with_yes_non_interactive_removes_stale_volume(
+    mock_resolve_volume: Mock, mock_volume_exists: Mock, mock_remove_volume: Mock, tmp_directory: Path
+) -> None:
+    # `server uninstall` keeps the volume and deletes .env; `server install -y --non-interactive` must not exit 1.
+    state.yes = True
+    state.non_interactive = True
+
+    result = configure_postgres(tmp_directory, False, "", "")
+
+    assert mock_remove_volume.call_args == mock.call("server_postgres")
+    assert result["DF_POSTGRES_PASSWORD"]
+
+
+@mock.patch("deepfellow.server.utils.configure.remove_volume")
+@mock.patch("deepfellow.server.utils.configure.volume_exists", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name", return_value="server_postgres")
+def test_configure_postgres_with_yes_non_interactive_keeps_volume_kept_by_rollback(
+    mock_resolve_volume: Mock, mock_volume_exists: Mock, mock_remove_volume: Mock, tmp_directory: Path
+) -> None:
+    (tmp_directory / "postgres-written").touch()
+    state.yes = True
+    state.non_interactive = True
+
+    with pytest.raises(typer.Exit) as exc_info:
+        configure_postgres(tmp_directory, False, "", "")
+
+    assert exc_info.value.exit_code == 1
+    assert mock_remove_volume.call_count == 0

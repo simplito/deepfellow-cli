@@ -54,9 +54,48 @@ CA_TRUST_DIRNAME = "trust"
 CA_TRUST_CONTAINER_DIR = "/trust"
 SSL_CERT_FILE_ENV = f"SSL_CERT_FILE={CA_TRUST_CONTAINER_DIR}/{CA_BUNDLE_FILENAME}"
 
-DF_MONGO_URL = "mongo:27017"
-DF_MONGO_PORT = 27017
 DF_MONGO_DB = "deepfellow"
+
+# Database backend of DeepFellow Server (`DF_DB_BACKEND`). An install has exactly one of them.
+DB_BACKEND_MONGO = "mongo"
+DB_BACKEND_POSTGRES = "postgres"
+# New installs use PostgreSQL; an existing install without `DF_DB_BACKEND` is on MongoDB.
+LEGACY_DB_BACKEND = DB_BACKEND_MONGO
+
+DF_POSTGRES_URL = "postgres:5432"
+DF_POSTGRES_PORT = 5432
+DF_POSTGRES_DB = "deepfellow"
+# `.env` keys of each backend; an install's `.env` holds only those of its `DF_DB_BACKEND`.
+MONGO_ENV_KEYS = (
+    "DF_MONGO_URL",
+    "DF_MONGO_USER",
+    "DF_MONGO_PASSWORD",
+    "DF_MONGO_DB",
+    "DF_MONGO_PORT",
+    "DF_MONGO_INITDB_ROOT_USERNAME",
+    "DF_MONGO_INITDB_ROOT_PASSWORD",
+)
+POSTGRES_ENV_KEYS = (
+    "DF_POSTGRES_URL",
+    "DF_POSTGRES_USER",
+    "DF_POSTGRES_PASSWORD",
+    "DF_POSTGRES_DB",
+    "DF_POSTGRES_PORT",
+)
+# Passwords DeepFellow Server refuses for PostgreSQL (see its `server/core/postgres.py`), plus its own default.
+POSTGRES_PLACEHOLDER_PASSWORDS = frozenset({"", "change-me", "secret"})
+
+# MongoDB snapshots taken by `server database migrate`. Outside the install directory, which
+# `server uninstall` deletes.
+DF_SERVER_SNAPSHOT_DIRECTORY = DF_DEEPFELLOW_DIRECTORY / "db-snapshots"
+# In the install directory: the `.env` values of the backend a migration or rollback left behind,
+# whose Docker volume is kept but no longer a service volume of the install.
+MONGO_ROLLBACK_ENV = "mongo-rollback.env"
+POSTGRES_ROLLBACK_ENV = "postgres-rollback.env"
+# In the install directory: the `mongo` service of `compose.yaml` as it was at the migration, for a rollback.
+MONGO_ROLLBACK_SERVICE = "mongo-rollback.yaml"
+# In the install directory: present while PostgreSQL may hold rows from a cutover that the install no longer uses.
+POSTGRES_WRITTEN_MARKER = "postgres-written"
 
 # Host address for ports of server-only services; `-` keeps an empty value (all interfaces).
 DF_INTERNAL_BIND_ADDRESS = "127.0.0.1"
@@ -174,14 +213,26 @@ DOCKER_COMPOSE_SERVER_BASE_ENVS = [
     # needs these so the config.json it may create on first boot matches the server's.
     "DF_METRICS_USERNAME=${DF_METRICS_USERNAME}",
     "DF_METRICS_PASSWORD=${DF_METRICS_PASSWORD}",
-    "DF_MONGO_URL=${DF_MONGO_URL}",
-    "DF_MONGO_USER=${DF_MONGO_USER}",
-    "DF_MONGO_PASSWORD=${DF_MONGO_PASSWORD}",
-    "DF_MONGO_DB=${DF_MONGO_DB}",
     "DF_LOG_LEVEL=${DF_LOG_LEVEL}",
     "DF_PLUGINS_SETUP=${DF_PLUGINS_SETUP}",
     "DF_VECTOR_DATABASE__PROVIDER__ACTIVE=${DF_VECTOR_DATABASE__PROVIDER__ACTIVE}",
     SSL_CERT_FILE_ENV,
+]
+
+# Database envs given to `server` and `nightshift` - only the chosen backend's (see DF_DB_BACKEND).
+DOCKER_COMPOSE_SERVER_MONGO_ENVS = [
+    "DF_DB_BACKEND=${DF_DB_BACKEND}",
+    "DF_MONGO_URL=${DF_MONGO_URL}",
+    "DF_MONGO_USER=${DF_MONGO_USER}",
+    "DF_MONGO_PASSWORD=${DF_MONGO_PASSWORD}",
+    "DF_MONGO_DB=${DF_MONGO_DB}",
+]
+DOCKER_COMPOSE_SERVER_POSTGRES_ENVS = [
+    "DF_DB_BACKEND=${DF_DB_BACKEND}",
+    "DF_POSTGRES_URL=${DF_POSTGRES_URL}",
+    "DF_POSTGRES_USER=${DF_POSTGRES_USER}",
+    "DF_POSTGRES_PASSWORD=${DF_POSTGRES_PASSWORD}",
+    "DF_POSTGRES_DB=${DF_POSTGRES_DB}",
 ]
 
 SERVER_CONTAINER_NAME = "server"
@@ -395,6 +446,32 @@ DOCKER_COMPOSE_MONGO_DB = {
 
 MONGO_IMAGE = "mongo:8.2.12@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3"
 MONGO_REPLICA_SET = "rs0"
+
+POSTGRES_IMAGE = "postgres:19.0@sha256:bb6e70add742cd868fb62cb3b2f67d1dd2bdd2b65a521e778420748753687c60"
+
+DOCKER_COMPOSE_POSTGRES = {
+    "postgres": {
+        "container_name": "postgres",
+        "image": POSTGRES_IMAGE,
+        "restart": "always",
+        "ports": [f"{INTERNAL_BIND_ADDRESS}:${{DF_POSTGRES_PORT}}:5432"],
+        "volumes": ["postgres:/var/lib/postgresql"],
+        "environment": [
+            "POSTGRES_USER=${DF_POSTGRES_USER}",
+            "POSTGRES_PASSWORD=${DF_POSTGRES_PASSWORD}",
+            "POSTGRES_DB=${DF_POSTGRES_DB}",
+        ],
+        "healthcheck": {
+            # `$$` is Compose's escape: the shell inside the container expands these. Over TCP, not the socket:
+            # during its first start the image runs an init-only server on the socket alone.
+            "test": ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'],
+            "interval": "10s",
+            "timeout": "5s",
+            "retries": 5,
+            "start_period": "10s",
+        },
+    }
+}
 
 
 def mongo_replica_set_service(name: str, volume: str, user: str, password_var: str, key_var: str) -> dict[str, Any]:
