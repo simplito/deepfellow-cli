@@ -1,18 +1,31 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
+import inspect
 from pathlib import Path
 from unittest import mock
 from unittest.mock import Mock
 
 import pytest
 import typer
+from typer.models import OptionInfo
 from typer.testing import CliRunner
 
+from deepfellow.common.defaults import DF_POSTGRES_DB, DF_POSTGRES_PORT, DF_POSTGRES_URL, DF_SERVER_SNAPSHOT_DIRECTORY
 from deepfellow.common.exceptions import DockerNetworkError
 from deepfellow.common.state import state
 from deepfellow.main import app
-from deepfellow.update import UpdateStepsError, _run_step, _update_components, _uses_local_image, update
+from deepfellow.server.update import update_server
+from deepfellow.update import (
+    ServerMigrationOptions,
+    UpdateStepsError,
+    _run_step,
+    _update_components,
+    _uses_local_image,
+    update,
+)
+
+DEFAULT_SNAPSHOT_DIR = DF_SERVER_SNAPSHOT_DIRECTORY.expanduser().absolute()
 
 
 def test_run_step_returns_true_when_step_succeeds() -> None:
@@ -85,6 +98,8 @@ def test_update_reexecs_remaining_steps_after_cli_update(
             str(state.cli_secrets_file),
             "update",
             "--skip-cli",
+            "--snapshot-dir",
+            DEFAULT_SNAPSHOT_DIR.as_posix(),
         ],
         raises=UpdateStepsError,
     )
@@ -172,15 +187,18 @@ def test_update_skip_cli_runs_steps_in_process(
     )
     assert mock_update_server.call_count == 1
     assert mock_update_server.call_args == mock.call(
-        directory=server_dir,
-        image=None,
-        local_image=False,
-        tag=None,
-        skip_version_check=False,
+        server_dir,
         nightshift=None,
-        rabbitmq_url=None,
-        rabbitmq_username="",
-        rabbitmq_password="",
+        migrate_database=False,
+        wipe_postgres=False,
+        allow_drift=False,
+        skip_unmappable=False,
+        snapshot_dir=DEFAULT_SNAPSHOT_DIR,
+        postgres_url=DF_POSTGRES_URL,
+        postgres_port=DF_POSTGRES_PORT,
+        postgres_database_name=DF_POSTGRES_DB,
+        postgres_username="",
+        postgres_password="",
     )
 
 
@@ -379,11 +397,12 @@ def test_update_falls_back_to_in_process_when_new_process_cant_start(
     mock_infra_dir.is_dir.return_value = True
     mock_get_server_dir.return_value.is_dir.return_value = True
 
-    update(skip_cli=False)
+    update(skip_cli=False, migrate_database=True)
 
     assert mock_run.call_count == 1
     assert mock_update_infra.call_count == 1
     assert mock_update_server.call_count == 1
+    assert mock_update_server.call_args.kwargs["migrate_database"] is True
     assert mock_echo.error.call_count == 0
     assert mock_echo.warning.call_count == 1
     message = mock_echo.warning.call_args.args[0]
@@ -491,3 +510,104 @@ def test_update_skip_cli_exits_1_when_a_step_fails(
 
     assert exc_info.value.exit_code == 1
     assert mock_update_server.call_count == 1
+
+
+@mock.patch("deepfellow.update.run")
+@mock.patch("deepfellow.update.shutil.which", return_value="/usr/bin/deepfellow")
+@mock.patch("deepfellow.update.update_cli")
+def test_update_forwards_server_migration_options_to_new_process(
+    mock_update_cli: Mock, mock_which: Mock, mock_run: Mock
+) -> None:
+    update(
+        skip_cli=False,
+        migrate_database=True,
+        wipe_postgres=True,
+        allow_drift=True,
+        skip_unmappable=True,
+        snapshot_dir=Path("~/snapshots"),
+        postgres_url="db.example:5432",
+        postgres_port=5433,
+        postgres_database_name="pg-db",
+        postgres_username="pg-user",
+        postgres_password="pg-password",
+    )
+
+    command = mock_run.call_args.args[0]
+    assert command[command.index("update") :] == [
+        "update",
+        "--skip-cli",
+        "--migrate-database",
+        "--wipe-postgres",
+        "--allow-drift",
+        "--skip-unmappable",
+        "--snapshot-dir",
+        (Path.home() / "snapshots").as_posix(),
+        "--postgres-url",
+        "db.example:5432",
+        "--postgres-port",
+        "5433",
+        "--postgres-database-name",
+        "pg-db",
+        "--postgres-username",
+        "pg-user",
+        "--postgres-password",
+        "pg-password",
+    ]
+
+
+@mock.patch("deepfellow.update.load_compose_file", return_value={"services": {}})
+@mock.patch("deepfellow.update.get_default_server_directory")
+@mock.patch("deepfellow.update.DF_INFRA_DIRECTORY")
+@mock.patch("deepfellow.update.update_server")
+@mock.patch("deepfellow.update.update_infra")
+def test_update_skip_cli_passes_server_migration_options_to_server_update(
+    mock_update_infra: Mock,
+    mock_update_server: Mock,
+    mock_infra_dir: Mock,
+    mock_get_server_dir: Mock,
+    mock_load_compose_file: Mock,
+    tmp_path: Path,
+) -> None:
+    mock_infra_dir.is_dir.return_value = False
+    mock_get_server_dir.return_value.is_dir.return_value = True
+
+    update(
+        skip_cli=True,
+        migrate_database=True,
+        wipe_postgres=True,
+        skip_unmappable=True,
+        snapshot_dir=tmp_path / "snapshots",
+        postgres_url="db.example:5432",
+        postgres_username="pg-user",
+    )
+
+    assert mock_update_server.call_args.kwargs == {
+        "nightshift": None,
+        "migrate_database": True,
+        "wipe_postgres": True,
+        "allow_drift": False,
+        "skip_unmappable": True,
+        "snapshot_dir": tmp_path / "snapshots",
+        "postgres_url": "db.example:5432",
+        "postgres_port": DF_POSTGRES_PORT,
+        "postgres_database_name": DF_POSTGRES_DB,
+        "postgres_username": "pg-user",
+        "postgres_password": "",
+    }
+
+
+def test_server_migration_options_default_flags_name_only_the_snapshot_dir() -> None:
+    assert ServerMigrationOptions().flags() == ["--snapshot-dir", DF_SERVER_SNAPSHOT_DIRECTORY.as_posix()]
+
+
+def test_update_server_has_no_typer_defaults_for_other_commands_to_inherit() -> None:
+    defaults = [parameter.default for parameter in inspect.signature(update_server).parameters.values()]
+
+    assert not [default for default in defaults if isinstance(default, OptionInfo)]
+
+
+def test_update_help_shows_server_migration_options() -> None:
+    result = CliRunner().invoke(app, ["update", "--help"])
+
+    for option in ("--migrate-database", "--wipe-postgres", "--snapshot-dir"):
+        assert option in result.output

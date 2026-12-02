@@ -17,7 +17,7 @@ from deepfellow.server.utils.postgres_migration import (
     MONGO_ROLLBACK_ENV,
     POSTGRES_ROLLBACK_ENV,
     MigrationError,
-    assert_mongo_volume_kept,
+    assert_rollback_possible,
     get_db_backend,
     has_mongo_rollback,
     local_database_services,
@@ -31,7 +31,7 @@ app = typer.Typer()
 
 
 def rollback_database(directory: Path, *, discard_postgres_writes: bool = False) -> None:
-    """Switch a migrated install back to MongoDB only, on the data MongoDB had at the cutover.
+    """Switch a migrated install back to MongoDB only and its previous image, on the data MongoDB had at the cutover.
 
     Args:
         directory: The server install directory.
@@ -48,14 +48,14 @@ def rollback_database(directory: Path, *, discard_postgres_writes: bool = False)
         )
         raise typer.Exit(1)
     try:
-        assert_mongo_volume_kept(directory)
+        previous_image = assert_rollback_possible(directory)
     except MigrationError as exc:
         echo.error(str(exc))
         reraise_if_debug(exc)
 
     echo.warning(
-        "Going back to MongoDB: DeepFellow Server will use the data MongoDB had at the migration. "
-        "Anything written to PostgreSQL since then is NOT carried back to MongoDB."
+        f"Going back to MongoDB and {previous_image}: DeepFellow Server will use the data MongoDB had at the "
+        "migration. Anything written to PostgreSQL since then is NOT carried back to MongoDB."
     )
     # Discards what PostgreSQL accepted since the migration, so the global --yes doesn't answer it.
     if not discard_postgres_writes and not echo.confirm(
@@ -86,10 +86,11 @@ def rollback_database(directory: Path, *, discard_postgres_writes: bool = False)
             "and the server's DF_MONGO_* variables, then start it with `deepfellow server start`."
         )
         reraise_if_debug(exc)
-    echo.success("DeepFellow Server uses MongoDB again.")
+    echo.success(f"DeepFellow Server uses MongoDB again, on {previous_image}.")
     echo.info(
         f"The PostgreSQL data volume and its settings ({POSTGRES_ROLLBACK_ENV}) are kept; "
-        "`deepfellow server database migrate` migrates again from the current MongoDB data, after asking to delete "
+        "`deepfellow server database migrate` (from 0.43 also `deepfellow server update`) migrates again from the "
+        "current MongoDB data, after asking to delete "
         "what PostgreSQL holds (or pass --wipe-postgres). `deepfellow server uninstall` doesn't remove that volume "
         "(`prune` does); remove it with `docker volume rm` once its data is no longer needed."
     )
@@ -105,7 +106,7 @@ def rollback(
         help="Don't ask: roll back even though anything written to PostgreSQL since the migration is lost.",
     ),
 ) -> None:
-    """Switch DeepFellow Server back from PostgreSQL to the MongoDB it was migrated from."""
+    """Switch DeepFellow Server back from PostgreSQL to the MongoDB and the version it was migrated from."""
     check_server_directory(directory)
     assert_docker()
     rollback_database(directory, discard_postgres_writes=discard_postgres_writes)

@@ -3,7 +3,10 @@
 
 """Tests for common/system.py."""
 
+import os
+import signal
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 from unittest.mock import Mock
@@ -12,7 +15,16 @@ import pytest
 import typer
 
 from deepfellow.common.state import state
-from deepfellow.common.system import SudoRemoveError, check_service_directory, is_command_available, rmtree, run
+from deepfellow.common.system import (
+    SudoRemoveError,
+    check_service_directory,
+    is_command_available,
+    rmtree,
+    run,
+    run_teed,
+)
+
+_REAL_POPEN_KILL = subprocess.Popen.kill
 
 
 class _CustomError(Exception):
@@ -322,3 +334,70 @@ def test_rmtree_permission_error_user_declines_sudo_raises_exit(
     assert mock_run.call_count == 0
     assert mock_echo.error.call_count == 1
     assert mock_echo.error.call_args == mock.call(f"Remove manually: sudo rm -rf {directory.as_posix()}")
+
+
+def test_run_teed_shows_and_appends_output_owner_only_and_returns_exit_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_file = tmp_path / "report.txt"
+    log_file.write_text("earlier\n")
+    log_file.chmod(0o644)
+    code = "import os, sys; print('out', flush=True); print(os.environ['DF_TEST'], file=sys.stderr); sys.exit(3)"
+
+    result = run_teed([sys.executable, "-c", code], log_file, cwd=tmp_path, extra_env={"DF_TEST": "err"})
+
+    assert result == 3
+    assert log_file.read_text() == "earlier\nout\nerr\n"
+    assert log_file.stat().st_mode & 0o777 == 0o600
+    assert capsys.readouterr().out == "out\nerr\n"
+
+
+def test_run_teed_gives_the_command_no_stdin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    log_file = tmp_path / "report.txt"
+    code = "import sys; print(repr(sys.stdin.read()))"
+    read_end, write_end = os.pipe()
+    os.write(write_end, b"answer meant for a prompt\n")
+    os.close(write_end)
+    saved_stdin = os.dup(0)
+    os.dup2(read_end, 0)
+    try:
+        result = run_teed([sys.executable, "-c", code], log_file)
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+
+    left_for_the_cli = os.read(read_end, 100)
+    os.close(read_end)
+    assert result == 0
+    assert log_file.read_text() == "''\n"
+    assert capsys.readouterr().out == "''\n"
+    assert left_for_the_cli == b"answer meant for a prompt\n"
+
+
+def test_run_teed_creates_log_file_owner_only(tmp_path: Path) -> None:
+    log_file = tmp_path / "report.txt"
+
+    result = run_teed([sys.executable, "-c", "pass"], log_file)
+
+    assert result == 0
+    assert log_file.read_text() == ""
+    assert log_file.stat().st_mode & 0o777 == 0o600
+
+
+@mock.patch("deepfellow.common.system.subprocess.Popen.kill", autospec=True, side_effect=_REAL_POPEN_KILL)
+@mock.patch("deepfellow.common.system.sys.stdout")
+def test_run_teed_kills_the_command_when_interrupted(mock_stdout: Mock, mock_kill: Mock, tmp_path: Path) -> None:
+    mock_stdout.write.side_effect = KeyboardInterrupt
+    code = "import time; print('started', flush=True); time.sleep(30)"
+
+    with pytest.raises(KeyboardInterrupt):
+        run_teed([sys.executable, "-c", code], tmp_path / "report.txt")
+
+    assert mock_kill.call_count == 1
+    process = mock_kill.call_args.args[0]
+    assert process.wait(timeout=5) == -signal.SIGKILL
+
+
+def test_run_teed_raises_when_the_command_does_not_start(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        run_teed([str(tmp_path / "missing")], tmp_path / "report.txt")

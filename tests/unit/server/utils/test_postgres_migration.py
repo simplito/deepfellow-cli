@@ -12,39 +12,60 @@ from unittest.mock import Mock
 import pytest
 
 from deepfellow.common.config import read_env_file, save_env_file
+from deepfellow.common.defaults import DF_POSTGRES_DB, DF_POSTGRES_URL, MIGRATION_IMAGE_PIN_ENV, POSTGRES_IMAGE
 from deepfellow.common.docker import load_compose_file, save_compose_file
 from deepfellow.common.exceptions import DockerNetworkError
 from deepfellow.server.utils.postgres_migration import (
+    EXTERNAL_POSTGRES_SETUP,
     MONGO_ROLLBACK_ENV,
     MONGO_ROLLBACK_SERVICE,
     POSTGRES_ROLLBACK_ENV,
     POSTGRES_WRITTEN_MARKER,
     SERVER_PYTHON,
+    ImageSupport,
     MigrationError,
     MigrationStepError,
     _wait_for_mongo,
+    _wait_for_postgres,
     add_postgres,
     assert_image_supports_migration,
     assert_mongo_volume_kept,
+    assert_rollback_possible,
+    check_external_postgres,
     discard_snapshot,
     disposable_mongo,
+    disposable_postgres,
+    failed_reports,
+    forget_image_pin,
     get_db_backend,
+    image_support,
     installed_postgres_target,
+    is_postgres_only_image,
     kept_database_volumes,
     mark_postgres_written,
+    mongo_data_size,
     postgres_may_hold_data,
+    pre_migration_image,
+    prepare_source,
+    previous_postgres_is_external,
+    previous_server_image,
+    record_image_pin,
     record_legacy_db_backend,
+    recorded_snapshot,
     rehearse_migration,
     remove_postgres,
     remove_service_container,
     resolve_postgres_target,
     run_cutover,
     run_server_script,
+    server_image,
+    snapshot_report,
     start_services,
     stop_server_services,
     switch_to_mongo_only,
     switch_to_postgres_only,
     take_snapshot,
+    volume_size,
 )
 
 LOCAL_POSTGRES_ENV = {
@@ -102,6 +123,7 @@ def test_run_server_script_runs_one_off_server_container_with_mount_and_env(
     ]
     assert "mongodb://u:p@h" not in " ".join(command)
     assert mock_run.call_args.kwargs["extra_env"] == {"SECRET_URI": "mongodb://u:p@h"}
+    assert mock_run.call_args.kwargs["stdin"] == subprocess.DEVNULL
 
 
 @mock.patch("deepfellow.server.utils.postgres_migration.generate_password", return_value="AbCd1234")
@@ -169,7 +191,7 @@ def test_assert_image_supports_migration_reports_docker_failure_as_failed_check(
 ) -> None:
     mock_run.side_effect = step_failure(1)
 
-    with pytest.raises(MigrationError, match="Unable to check the installed DeepFellow Server image"):
+    with pytest.raises(MigrationError, match="Unable to check the DeepFellow Server image"):
         assert_image_supports_migration(mongo_install)
 
 
@@ -1028,3 +1050,463 @@ def test_switch_to_postgres_only_only_warns_about_files_it_cannot_restore(
 
     assert mock_write.call_count > 1
     assert "Unable to restore" in mock_echo.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(("returncode", "needs_prepare_source"), [(0, True), (4, False)])
+@mock.patch("deepfellow.server.utils.postgres_migration.ensure_network")
+@MOCK_RUN
+def test_assert_image_supports_migration_tells_whether_prepare_source_is_needed(
+    mock_run: Mock, mock_ensure_network: Mock, returncode: int, needs_prepare_source: bool, mongo_install: Path
+) -> None:
+    mock_run.side_effect = step_failure(returncode) if returncode else None
+
+    result = assert_image_supports_migration(mongo_install)
+
+    assert result is needs_prepare_source
+    assert "prepare-source" in mock_run.call_args.args[0][-1]
+    assert "DF_SERVER_IMAGE" not in mock_run.call_args.kwargs["extra_env"]
+
+
+@pytest.mark.parametrize(("returncode", "postgres_only"), [(0, True), (3, False), (4, False)])
+@mock.patch("deepfellow.server.utils.postgres_migration.ensure_network")
+@MOCK_RUN
+def test_is_postgres_only_image_checks_the_given_image(
+    mock_run: Mock, mock_ensure_network: Mock, returncode: int, postgres_only: bool, mongo_install: Path
+) -> None:
+    mock_run.side_effect = step_failure(returncode) if returncode else None
+
+    result = is_postgres_only_image(mongo_install, "deepfellow-server:2.0.0")
+
+    assert result is postgres_only
+    assert mock_run.call_args.kwargs["extra_env"] == {"DF_SERVER_IMAGE": "deepfellow-server:2.0.0"}
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_prepare_source_runs_it_in_a_server_container(mock_run_script: Mock, tmp_path: Path) -> None:
+    prepare_source(tmp_path)
+
+    assert mock_run_script.call_args.args[:2] == (tmp_path, "MongoDB preparation")
+    assert mock_run_script.call_args.args[2][-2:] == ["server.scripts.migrate_mongo_to_postgres", "prepare-source"]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.start_services")
+@MOCK_RUN
+def test_mongo_data_size_starts_local_mongo_and_reads_db_stats(
+    mock_run: Mock, mock_start_services: Mock, mongo_install: Path
+) -> None:
+    mock_run.return_value = "warning from the image\n123456\n"
+
+    result = mongo_data_size(mongo_install)
+
+    assert result == 123456
+    assert mock_start_services.call_args == mock.call(mongo_install, ["mongo"])
+    command = mock_run.call_args.args[0]
+    assert command[:7] == ["docker", "compose", "run", "--rm", "--no-deps", "-T", "server"]
+    assert "dbStats" in command[-1]
+    assert mock_run.call_args.kwargs["capture_output"] is True
+    assert mock_run.call_args.kwargs["stdin"] == subprocess.DEVNULL
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.start_services")
+@MOCK_RUN
+def test_mongo_data_size_of_external_mongo_starts_nothing(
+    mock_run: Mock, mock_start_services: Mock, mongo_install: Path
+) -> None:
+    make_external_mongo_install(mongo_install)
+    mock_run.return_value = "42\n"
+
+    result = mongo_data_size(mongo_install)
+
+    assert result == 42
+    assert mock_start_services.call_count == 0
+
+
+@pytest.mark.parametrize("output", ["", "not a number\n", None])
+@mock.patch("deepfellow.server.utils.postgres_migration.start_services")
+@MOCK_RUN
+def test_mongo_data_size_refuses_unexpected_answer(
+    mock_run: Mock, mock_start_services: Mock, output: str | None, mongo_install: Path
+) -> None:
+    mock_run.return_value = output
+
+    with pytest.raises(MigrationError, match="unexpected answer"):
+        mongo_data_size(mongo_install)
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.start_services")
+@MOCK_RUN
+def test_mongo_data_size_reports_unreachable_mongo(
+    mock_run: Mock, mock_start_services: Mock, mongo_install: Path
+) -> None:
+    mock_run.side_effect = MigrationError("connection refused")
+
+    with pytest.raises(MigrationError, match="size of the MongoDB data"):
+        mongo_data_size(mongo_install)
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_teed", return_value=0)
+def test_run_server_script_with_report_tees_its_output(mock_run_teed: Mock, tmp_path: Path) -> None:
+    report = tmp_path / "mongo.archive.report.txt"
+
+    run_server_script(tmp_path, "dry run", ["python"], report=report, image="deepfellow-server:2.0.0")
+
+    assert mock_run_teed.call_args.args[1] == report
+    assert mock_run_teed.call_args.kwargs == {
+        "cwd": tmp_path,
+        "extra_env": {"DF_SERVER_IMAGE": "deepfellow-server:2.0.0"},
+    }
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_teed", return_value=1)
+def test_run_server_script_with_report_maps_exit_code_to_step_error(mock_run_teed: Mock, tmp_path: Path) -> None:
+    with pytest.raises(MigrationStepError, match="refused") as exc_info:
+        run_server_script(tmp_path, "cutover", ["python"], report=tmp_path / "report.txt")
+
+    assert exc_info.value.returncode == 1
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_teed", side_effect=OSError("disk full"))
+def test_run_server_script_with_report_wraps_os_error(mock_run_teed: Mock, tmp_path: Path) -> None:
+    with pytest.raises(MigrationError, match="Unable to run the cutover: disk full"):
+        run_server_script(tmp_path, "cutover", ["python"], report=tmp_path / "report.txt")
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_rehearse_and_cutover_append_to_the_report(mock_run_script: Mock, tmp_path: Path) -> None:
+    archive = tmp_path / "mongo-1.archive"
+    report = snapshot_report(archive)
+
+    rehearse_migration(tmp_path, skip_unmappable=False, report=report)
+    run_cutover(tmp_path, archive, allow_drift=False, skip_unmappable=False, report=report)
+
+    assert report == tmp_path / "mongo-1.archive.report.txt"
+    assert [call.kwargs["report"] for call in mock_run_script.call_args_list] == [report, report]
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_switch_to_postgres_only_records_previous_image_and_snapshot_for_rollback(
+    mock_configure_postgres: Mock, mongo_install: Path, tmp_path: Path
+) -> None:
+    archive = tmp_path / "snapshots" / "mongo-1.archive"
+    add_postgres(mongo_install)
+
+    switch_to_postgres_only(mongo_install, "deepfellow-server:1.0.0", archive)
+
+    assert previous_server_image(mongo_install) == "deepfellow-server:1.0.0"
+    assert recorded_snapshot(mongo_install) == archive
+    assert "DF_SERVER_IMAGE" not in read_env_file(mongo_install / ".env")
+
+
+def test_previous_image_and_snapshot_are_none_without_rollback_file(mongo_install: Path) -> None:
+    assert previous_server_image(mongo_install) is None
+    assert recorded_snapshot(mongo_install) is None
+
+
+def test_server_image_reads_the_pinned_image(mongo_install: Path) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:1.0.0"}, quiet=True)
+
+    assert server_image(mongo_install) == "deepfellow-server:1.0.0"
+
+
+def test_pre_migration_image_without_record_is_the_pinned_image(mongo_install: Path) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:1.0.0"}, quiet=True)
+
+    assert pre_migration_image(mongo_install) == "deepfellow-server:1.0.0"
+
+
+def test_pre_migration_image_is_the_recorded_one_while_the_new_image_is_pinned(mongo_install: Path) -> None:
+    record_image_pin(mongo_install, "deepfellow-server:1.0.0", "deepfellow-server:2.0.0")
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:2.0.0"}, quiet=True)
+
+    assert pre_migration_image(mongo_install) == "deepfellow-server:1.0.0"
+
+
+def test_pre_migration_image_ignores_record_once_another_image_is_pinned(mongo_install: Path) -> None:
+    record_image_pin(mongo_install, "deepfellow-server:1.0.0", "deepfellow-server:2.0.0")
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:1.1.0"}, quiet=True)
+
+    assert pre_migration_image(mongo_install) == "deepfellow-server:1.1.0"
+
+
+def test_forget_image_pin_removes_the_record(mongo_install: Path) -> None:
+    record_image_pin(mongo_install, "deepfellow-server:1.0.0", "deepfellow-server:2.0.0")
+
+    forget_image_pin(mongo_install)
+
+    assert not (mongo_install / MIGRATION_IMAGE_PIN_ENV).exists()
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_switch_to_postgres_only_forgets_the_image_pin(mock_configure_postgres: Mock, mongo_install: Path) -> None:
+    add_postgres(mongo_install)
+    record_image_pin(mongo_install, "deepfellow-server:1.0.0", "deepfellow-server:2.0.0")
+
+    switch_to_postgres_only(mongo_install, "deepfellow-server:1.0.0")
+
+    assert not (mongo_install / MIGRATION_IMAGE_PIN_ENV).exists()
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.assert_mongo_volume_kept")
+def test_assert_rollback_possible_returns_previous_image(mock_volume_kept: Mock, mongo_install: Path) -> None:
+    save_env_file(mongo_install / MONGO_ROLLBACK_ENV, {"DF_SERVER_IMAGE": "deepfellow-server:1.0.0"}, quiet=True)
+
+    assert assert_rollback_possible(mongo_install) == "deepfellow-server:1.0.0"
+    assert mock_volume_kept.call_args == mock.call(mongo_install)
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.assert_mongo_volume_kept")
+def test_assert_rollback_possible_refuses_without_previous_image(mock_volume_kept: Mock, mongo_install: Path) -> None:
+    save_env_file(mongo_install / MONGO_ROLLBACK_ENV, {"DF_MONGO_USER": "app-user"}, quiet=True)
+
+    with pytest.raises(MigrationError, match="DF_SERVER_IMAGE"):
+        assert_rollback_possible(mongo_install)
+
+
+@MOCK_RUN
+def test_volume_size_measures_the_volume_read_only_without_network(mock_run: Mock) -> None:
+    mock_run.return_value = "2048\t/data\n"
+
+    result = volume_size("install_mongo", "deepfellow-server:2.0.0")
+
+    assert result == 2048
+    assert mock_run.call_args.args[0] == [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-v",
+        "install_mongo:/data:ro",
+        "--entrypoint",
+        "du",
+        "deepfellow-server:2.0.0",
+        "-sb",
+        "/data",
+    ]
+
+
+@pytest.mark.parametrize("failure", [MigrationError("no such image"), "", "garbage"])
+@MOCK_RUN
+def test_volume_size_is_none_when_it_cannot_be_measured(mock_run: Mock, failure: object) -> None:
+    if isinstance(failure, Exception):
+        mock_run.side_effect = failure
+    else:
+        mock_run.return_value = failure
+
+    assert volume_size("install_mongo", "deepfellow-server:2.0.0") is None
+
+
+def test_failed_reports_are_those_without_their_snapshot(tmp_path: Path) -> None:
+    (tmp_path / "mongo-1.archive").write_text("kept snapshot")
+    for name in ("mongo-1.archive.report.txt", "mongo-2.archive.report.txt", "mongo-2.archive.verified.json"):
+        (tmp_path / name).write_text("x")
+
+    assert failed_reports(tmp_path) == [tmp_path / "mongo-2.archive.report.txt"]
+    assert failed_reports(tmp_path / "missing") == []
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_add_postgres_external_chosen_without_url_does_not_offer_local_credentials(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    save_env_file(mongo_install / POSTGRES_ROLLBACK_ENV, LOCAL_POSTGRES_ENV, docker_note=False, quiet=True)
+
+    add_postgres(mongo_install, local=False)
+
+    args = mock_configure_postgres.call_args.args
+    assert args[1] is True
+    assert args[4] == DF_POSTGRES_URL
+    assert args[6] == {}
+    assert "postgres" not in load_compose_file(mongo_install / "compose.yaml")["services"]
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_add_postgres_external_chosen_reuses_earlier_external_postgres(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    save_env_file(mongo_install / POSTGRES_ROLLBACK_ENV, EXTERNAL_POSTGRES_ENV, docker_note=False, quiet=True)
+
+    add_postgres(mongo_install, local=False)
+
+    args = mock_configure_postgres.call_args.args
+    assert args[1] is True
+    assert args[4:6] == ("db.example:5432", "df")
+    assert args[6]["df_postgres_user"] == "ext-user"
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_add_postgres_local_chosen_after_external_attempt_adds_local_postgres_without_its_credentials(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    save_env_file(mongo_install / POSTGRES_ROLLBACK_ENV, EXTERNAL_POSTGRES_ENV, docker_note=False, quiet=True)
+
+    add_postgres(mongo_install, local=True)
+
+    args = mock_configure_postgres.call_args.args
+    assert args[1] is False
+    assert args[4] == DF_POSTGRES_URL
+    assert args[6] == {}
+    assert "postgres" in load_compose_file(mongo_install / "compose.yaml")["services"]
+
+
+@pytest.mark.parametrize(
+    ("kept", "expected"), [(EXTERNAL_POSTGRES_ENV, True), (LOCAL_POSTGRES_ENV, False), ({}, False)]
+)
+def test_previous_postgres_is_external_follows_earlier_attempt(
+    kept: dict[str, str], expected: bool, mongo_install: Path
+) -> None:
+    if kept:
+        save_env_file(mongo_install / POSTGRES_ROLLBACK_ENV, kept, docker_note=False, quiet=True)
+
+    result = previous_postgres_is_external(mongo_install)
+
+    assert result is expected
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_check_external_postgres_connects_from_server_container(mock_run_script: Mock, mongo_install: Path) -> None:
+    check_external_postgres(mongo_install)
+
+    directory, step, command = mock_run_script.call_args.args
+    assert (directory, step, command[:2]) == (mongo_install, "PostgreSQL check", [SERVER_PYTHON, "-c"])
+    compile(command[2], "<check>", "exec")
+    assert "asyncpg.connect" in command[2]
+    assert "has_schema_privilege('public', 'CREATE')" in command[2]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_check_external_postgres_failed_connection_says_what_to_set_up(
+    mock_run_script: Mock, mongo_install: Path
+) -> None:
+    save_env_file(mongo_install / ".env", EXTERNAL_POSTGRES_ENV, quiet=True)
+    mock_run_script.side_effect = MigrationStepError("PostgreSQL check", 1)
+
+    with pytest.raises(MigrationError) as exc_info:
+        check_external_postgres(mongo_install)
+
+    message = str(exc_info.value)
+    assert "Unable to connect to the PostgreSQL at db.example:5432 (user ext-user, database df)" in message
+    assert EXTERNAL_POSTGRES_SETUP in message
+    assert "ext-password" not in message
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_check_external_postgres_without_create_privilege_says_so(mock_run_script: Mock, mongo_install: Path) -> None:
+    mock_run_script.side_effect = MigrationStepError("PostgreSQL check", 3)
+
+    with pytest.raises(MigrationError, match="can't create tables in the public schema"):
+        check_external_postgres(mongo_install)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "expected"),
+    [(0, ImageSupport.REQUIRED), (4, ImageSupport.OPTIONAL), (3, ImageSupport.NONE)],
+)
+@mock.patch("deepfellow.server.utils.postgres_migration.ensure_network")
+@MOCK_RUN
+def test_image_support_tells_whether_the_image_requires_offers_or_lacks_the_migration(
+    mock_run: Mock, mock_ensure_network: Mock, returncode: int, expected: ImageSupport, mongo_install: Path
+):
+    mock_run.side_effect = step_failure(returncode) if returncode else None
+
+    result = image_support(mongo_install)
+
+    assert result is expected
+    assert "DF_SERVER_IMAGE" not in mock_run.call_args.kwargs["extra_env"]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration._wait_for_postgres")
+@MOCK_RUN
+def test_disposable_postgres_yields_its_settings_and_is_removed_afterwards(
+    mock_run: Mock, mock_wait_for_postgres: Mock
+):
+    settings: list[dict[str, str]] = []
+
+    with disposable_postgres("test-net") as postgres_env:
+        settings.append(postgres_env)
+
+    start_command = mock_run.call_args_list[0].args[0]
+    name = start_command[start_command.index("--name") + 1]
+    password = mock_run.call_args_list[0].kwargs["extra_env"]["POSTGRES_PASSWORD"]
+    assert name.startswith("df-dry-run-postgres-")
+    assert start_command[start_command.index("--network") + 1] == "test-net"
+    assert start_command[-1] == POSTGRES_IMAGE
+    assert "-p" not in start_command
+    assert password not in start_command
+    assert settings == [
+        {
+            "DF_POSTGRES_URL": f"{name}:5432",
+            "DF_POSTGRES_USER": "dryrun",
+            "DF_POSTGRES_PASSWORD": password,
+            "DF_POSTGRES_DB": DF_POSTGRES_DB,
+        }
+    ]
+    assert mock_wait_for_postgres.call_args == mock.call(name)
+    assert mock_run.call_args.args[0] == ["docker", "rm", "-f", "-v", name]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration._wait_for_postgres")
+@MOCK_RUN
+def test_disposable_postgres_is_removed_when_the_dry_run_fails(mock_run: Mock, mock_wait_for_postgres: Mock):
+    def failing_dry_run() -> None:
+        with disposable_postgres("test-net"):
+            raise MigrationError("dry run failed")
+
+    with pytest.raises(MigrationError, match="dry run failed"):
+        failing_dry_run()
+
+    assert mock_run.call_args.args[0][:4] == ["docker", "rm", "-f", "-v"]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration._wait_for_postgres")
+@mock.patch("deepfellow.server.utils.postgres_migration.echo")
+@MOCK_RUN
+def test_disposable_postgres_start_failure_still_removes_container(
+    mock_run: Mock, mock_echo: Mock, mock_wait_for_postgres: Mock
+):
+    mock_run.side_effect = [MigrationError("pull access denied"), MigrationError("no such container")]
+
+    def start() -> None:
+        with disposable_postgres("test-net"):
+            pass
+
+    with pytest.raises(MigrationError, match="temporary PostgreSQL for the dry run"):
+        start()
+
+    assert mock_run.call_args.args[0][:4] == ["docker", "rm", "-f", "-v"]
+    assert mock_wait_for_postgres.call_count == 0
+    assert mock_echo.warning.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.time")
+@MOCK_RUN
+def test_wait_for_postgres_retries_until_it_accepts_tcp_connections(mock_run: Mock, mock_time: Mock):
+    mock_time.monotonic.return_value = 0
+    mock_run.side_effect = [MigrationError("not yet"), "accepting connections"]
+
+    _wait_for_postgres("df-dry-run-postgres-x")
+
+    assert mock_run.call_count == 2
+    assert mock_time.sleep.call_count == 1
+    assert mock_run.call_args.args[0][:4] == ["docker", "exec", "df-dry-run-postgres-x", "pg_isready"]
+    assert mock_run.call_args.args[0][4:6] == ["-h", "127.0.0.1"]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.time")
+@MOCK_RUN
+def test_wait_for_postgres_gives_up_after_timeout(mock_run: Mock, mock_time: Mock):
+    mock_time.monotonic.side_effect = [0, 1, 10_000]
+    mock_run.side_effect = MigrationError("not yet")
+
+    with pytest.raises(MigrationError, match="did not start in time"):
+        _wait_for_postgres("df-dry-run-postgres-x")
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_rehearse_migration_runs_against_the_given_postgres(mock_run_server_script: Mock, tmp_path: Path):
+    postgres_env = {"DF_POSTGRES_URL": "df-dry-run-postgres-x:5432", "DF_POSTGRES_PASSWORD": "secret-pw"}
+
+    rehearse_migration(tmp_path, skip_unmappable=False, postgres_env=postgres_env)
+
+    assert mock_run_server_script.call_args.kwargs["env"] == postgres_env
+    assert mock_run_server_script.call_args.args[2][-2:] == ["migrate", "--dry-run"]

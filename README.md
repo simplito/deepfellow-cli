@@ -174,14 +174,21 @@ deepfellow server organization create                # Create an organization
 deepfellow server project create                     # Create a project
 deepfellow server api-key create                     # Generate an API key
 deepfellow server env set                            # Set / unset env variable
+deepfellow server database status                    # Show the database in use and what a migration kept
+deepfellow server database check                     # Check a MongoDB install is ready to move (changes nothing)
 deepfellow server database migrate                   # Move a MongoDB install to PostgreSQL (optional until 0.43)
 deepfellow server database rollback                  # Go back to MongoDB after a migration
+deepfellow server database cleanup                   # Remove what a migration kept for a rollback
 deepfellow server uninstall                          # Full removal
 ```
 
 #### Database (MongoDB → PostgreSQL)
 
 `server install` installs new servers on PostgreSQL (a local one, or an external one with `--postgres-url`). Installs still on MongoDB keep working, but MongoDB is deprecated: move the data with `deepfellow server database migrate` when convenient. From 0.43, `deepfellow server update` moves the data as part of the update.
+
+- `deepfellow server database check` tells whether the data is ready to move, without changing anything: it checks the server image, the free disk space for the MongoDB snapshot (twice the MongoDB data size) and runs the migration's dry run in a temporary PostgreSQL that is removed afterwards. It exits non-zero when it finds a problem.
+- `deepfellow server update` to 0.42 offers the move right after the update (default No; `--yes` doesn't answer it). Non-interactive, it moves the data only with `--migrate-database`.
+- After a move, `deepfellow server database rollback` goes back to MongoDB and `deepfellow server database cleanup` removes what was kept for that.
 
 #### OpenTelemetry
 
