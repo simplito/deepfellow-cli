@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `RELEASE.md`: the tag goes on the release merge commit by its SHA, the release MR has one commit, and the release stops when `main` moves before the merge
 - The local OTel collector no longer overwrites `environment` and `service.version` with hardcoded values
 - Existing installations keep their collector configuration until `server install` is run again
 

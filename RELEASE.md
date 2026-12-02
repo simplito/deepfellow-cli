@@ -4,6 +4,8 @@
 
 Releases go through a Merge Request to `main`. The tag is pushed **after** the MR is merged, not before.
 
+The tag goes on the merge commit of the release MR, by its SHA. If anything reached `main` after the release branch was created, do not merge: stop the release and decide the next step (step 5).
+
 ## Steps
 
 1. Create a release branch from `main`:
@@ -15,17 +17,25 @@ Releases go through a Merge Request to `main`. The tag is pushed **after** the M
 3. Update `version` in `pyproject.toml` and `uv.lock`.
 
    `uv.lock` stores the project version too. Change the `version` of the `deepfellow-cli` package in it by hand, to the same value as in `pyproject.toml`, and do not run `uv lock`: it also rewrites the `revision` line when the local uv writes a different one than the uv that last wrote the file. Check that `git diff uv.lock` shows that one line only.
-4. Commit:
+4. Commit. The release MR must have exactly one commit, so put the whole release in this one (amend it if you need to change something):
    ```bash
    git commit -am "Release 0.9.0"
    git push origin release/0.9.0
    ```
 5. Open an MR targeting `main` and get it reviewed and merged via the GitLab UI.
-6. After the MR is merged, tag the merge commit on `main`:
+
+   Before merging, check that nothing reached `main` after the release branch was created: the MR must not say the source branch is behind the target branch. Otherwise the merge commit, and so the tag, would ship those commits without the release MR pipeline and outside the release's changelog section. If something did, do not merge: stop the release and decide the next step.
+
+   - Recreate the release branch from `main`: it brings those changes into the release and its changelog.
+   - Or wait, if the release should not carry those changes.
+6. After the MR is merged, tag its merge commit by its SHA. Do not `git pull` and tag the tip of `main`: it also includes anything merged after the release MR.
    ```bash
-   git tag v0.9.0
+   glab mr view <IID> -F json | jq -r .merge_commit_sha
+   git fetch origin
+   git tag v0.9.0 <merge_commit_sha>
    git push origin v0.9.0
    ```
+   `<IID>` is the number of the release MR from step 5.
 
 CI picks up the tag and automatically pushes to [github.com/simplito/deepfellow-cli](https://github.com/simplito/deepfellow-cli).
 
