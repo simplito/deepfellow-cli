@@ -8,9 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- `server database migrate` moves DeepFellow Server from MongoDB to PostgreSQL (snapshot, dry run, cutover)
-- `server database rollback` switches a migrated install back to its MongoDB
-- `--wipe-postgres` on `server database migrate`, to migrate again after a rollback without being asked
+- `server update` moves an install still on MongoDB to PostgreSQL when the new version runs on PostgreSQL only (0.43 on), after a pre-flight check and a confirmation (`--migrate-database` when non-interactive, `--snapshot-dir` for where the snapshot goes); `deepfellow update` does the same and takes the same options
+- `server update` to a version that can move the data but still runs on MongoDB (0.42) says MongoDB is deprecated and offers the move right after the update (default No; `--yes` doesn't answer it, non-interactive it moves the data only with `--migrate-database`)
+- `server database check` tells whether a MongoDB install is ready to move to PostgreSQL: the server image, free disk space for the snapshot, and a dry run in a temporary PostgreSQL; changes nothing and exits non-zero on problems
+- `server database migrate` moves the data on the installed version, or retries a move `server update` started (snapshot, dry run, cutover)
+- `server database rollback` goes back to MongoDB and the version that ran on it
+- `server database status` shows the database in use and what is kept for a rollback
+- `server database cleanup` removes the MongoDB data, snapshot and settings kept for a rollback, and the reports of failed migrations
+- `--wipe-postgres` on `server update` and `server database migrate`, to migrate again after a rollback without being asked
+- `--skip-unmappable` and `--allow-drift` on `server update` and `deepfellow update`, so the move to PostgreSQL can go ahead when the dry run finds data it can't map or MongoDB changed since the snapshot
+- That move asks whether to add a local PostgreSQL or use an existing external one (`--postgres-*` options on `server update`, `deepfellow update` and `server database migrate`), and checks the external one before stopping the server
 - `--postgres-*` options on `server install`, for a local or external PostgreSQL
 - `--postgres-port/-username/-password` options on `suite install`
 - `ti` command group installs and manages DeepFellow Threat Intelligence (v0.1.0); `deepfellow prune` and `cli uninstall --prune` remove it too
@@ -21,7 +28,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Breaking:** `server install` and `suite install` install new DeepFellow Servers on PostgreSQL; existing MongoDB installs keep working
 - Reinstalling over an install still on MongoDB stops and points to `server database migrate`, optional until `server update` moves the data in 0.43
-- `server update` on a MongoDB install says MongoDB is deprecated, points to the migration and offers to run it
 - `RELEASE.md`: the tag goes on the release merge commit by its SHA, the release MR has one commit, and the release stops when `main` moves before the merge
 - The local OTel collector no longer overwrites `environment` and `service.version` with hardcoded values
 - Existing installations keep their collector configuration until `server install` is run again

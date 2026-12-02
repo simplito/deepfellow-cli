@@ -96,6 +96,9 @@ POSTGRES_ROLLBACK_ENV = "postgres-rollback.env"
 MONGO_ROLLBACK_SERVICE = "mongo-rollback.yaml"
 # In the install directory: present while PostgreSQL may hold rows from a cutover that the install no longer uses.
 POSTGRES_WRITTEN_MARKER = "postgres-written"
+# In the install directory: the image a migration replaced and the one it pinned, while the migration may still need
+# to pin the replaced one again - kept after a migration cut off before it could (power loss, kill -9).
+MIGRATION_IMAGE_PIN_ENV = "migration-image-pin.env"
 
 # Host address for ports of server-only services; `-` keeps an empty value (all interfaces).
 DF_INTERNAL_BIND_ADDRESS = "127.0.0.1"

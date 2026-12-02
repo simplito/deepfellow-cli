@@ -6,6 +6,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,55 @@ def run(
         reraise_if_debug(exc_info)
     else:
         return process.stdout
+
+
+def run_teed(
+    command: list[str], log_file: Path, cwd: Path | None = None, extra_env: Mapping[str, str] | None = None
+) -> int:
+    """Run `command`, showing its output and appending it to `log_file` (created owner-only, `0600`).
+
+    stdout and stderr are merged, line by line, as they come. Unlike `run()`, a non-zero exit is
+    returned, not raised. If interrupted, the command is killed before the exception propagates.
+    The command gets no stdin, so it can't take input meant for the CLI's own prompts.
+
+    Args:
+        command: Command to run.
+        log_file: File the output is appended to.
+        cwd: Directory to run from.
+        extra_env: Additional environment variables for the subprocess only (see `run()`).
+
+    Returns:
+        The command's exit code.
+
+    Raises:
+        OSError: If the command can't be started or `log_file` can't be written.
+    """
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    env.update(extra_env or {})
+    fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    log_file.chmod(0o600)
+    with (
+        os.fdopen(fd, "a", encoding="utf-8") as log,
+        subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as process,
+    ):
+        try:
+            for line in process.stdout or ():
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log.write(line)
+        except BaseException:
+            process.kill()
+            raise
+        return process.wait()
 
 
 class SudoRemoveError(Exception):

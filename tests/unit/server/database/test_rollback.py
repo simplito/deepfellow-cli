@@ -10,19 +10,19 @@ from unittest.mock import Mock
 import pytest
 import typer
 
-from deepfellow.common.config import read_env_file
+from deepfellow.common.config import read_env_file, save_env_file
 from deepfellow.common.docker import DockerError, load_compose_file, save_compose_file
 from deepfellow.server.database.rollback import rollback, rollback_database
 from deepfellow.server.utils.postgres_migration import (
     MONGO_ROLLBACK_ENV,
     POSTGRES_ROLLBACK_ENV,
     MigrationError,
-    add_postgres,
     assert_mongo_volume_kept,
     switch_to_mongo_only,
-    switch_to_postgres_only,
 )
 
+# As in this directory's conftest.py.
+PREVIOUS_IMAGE = "hub.simplito.com/deepfellow/deepfellow-server:1.0.0"
 LOCAL_POSTGRES_ENV = {
     "DF_POSTGRES_URL": "postgres:5432",
     "DF_POSTGRES_USER": "pg-user",
@@ -32,16 +32,7 @@ LOCAL_POSTGRES_ENV = {
 }
 
 
-@pytest.fixture
-@mock.patch("deepfellow.server.utils.postgres_migration.configure_postgres", return_value=LOCAL_POSTGRES_ENV)
-def migrated_install(mock_configure_postgres: Mock, mongo_install: Path) -> Path:
-    """An install migrated to PostgreSQL by `server database migrate`, as files only."""
-    add_postgres(mongo_install)
-    switch_to_postgres_only(mongo_install)
-    return mongo_install
-
-
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.start_server")
 @mock.patch("deepfellow.server.database.rollback.remove_service_container")
 @mock.patch("deepfellow.server.database.rollback.stop_server_services")
@@ -64,6 +55,8 @@ def test_rollback_database_leaves_no_postgres_service_or_variables(
     env = read_env_file(migrated_install / ".env")
     assert env["DF_DB_BACKEND"] == "mongo"
     assert env["DF_MONGO_PASSWORD"] == "app-password"
+    assert env["DF_SERVER_IMAGE"] == PREVIOUS_IMAGE
+    assert "DF_MONGO_SNAPSHOT" not in env
     assert not [key for key in env if key.startswith("DF_POSTGRES_")]
     assert (migrated_install / POSTGRES_ROLLBACK_ENV).is_file()
     assert "NOT carried back" in mock_echo.warning.call_args.args[0]
@@ -73,7 +66,7 @@ def test_rollback_database_leaves_no_postgres_service_or_variables(
     assert mock_start_server.call_args == mock.call(migrated_install)
 
 
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.stop_server_services")
 @mock.patch("deepfellow.server.database.rollback.echo")
 def test_rollback_database_declined_changes_nothing(
@@ -119,7 +112,7 @@ def test_rollback_database_refused_on_mongo_install(mock_echo: Mock, mock_stop: 
     assert mock_stop.call_count == 0
 
 
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.start_server")
 @mock.patch("deepfellow.server.database.rollback.remove_service_container")
 @mock.patch("deepfellow.server.database.rollback.stop_server_services")
@@ -143,7 +136,7 @@ def test_rollback_database_from_external_postgres_removes_no_container(
     assert read_env_file(migrated_install / ".env")["DF_DB_BACKEND"] == "mongo"
 
 
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.start_server")
 @mock.patch("deepfellow.server.database.rollback.stop_server_services")
 @mock.patch("deepfellow.server.database.rollback.echo")
@@ -165,7 +158,7 @@ def test_rollback_database_exits_when_server_does_not_stop(
     assert mock_start_server.call_count == 0
 
 
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.start_server")
 @mock.patch("deepfellow.server.database.rollback.switch_to_mongo_only")
 @mock.patch("deepfellow.server.database.rollback.remove_service_container")
@@ -193,7 +186,7 @@ def test_rollback_database_reports_file_error_while_switching(
     assert mock_start_server.call_count == 0
 
 
-@mock.patch("deepfellow.server.database.rollback.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.assert_rollback_possible", return_value=PREVIOUS_IMAGE)
 @mock.patch("deepfellow.server.database.rollback.start_server")
 @mock.patch("deepfellow.server.database.rollback.remove_service_container")
 @mock.patch("deepfellow.server.database.rollback.stop_server_services")
@@ -315,3 +308,19 @@ def test_switch_to_mongo_only_failure_restores_install_files(mock_save_env: Mock
     assert {name: (migrated_install / name).read_text() for name in names} == before
     assert not (migrated_install / POSTGRES_ROLLBACK_ENV).exists()
     assert not (migrated_install / "init-mongo.sh").exists()
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.assert_mongo_volume_kept")
+@mock.patch("deepfellow.server.database.rollback.stop_server_services")
+@mock.patch("deepfellow.server.database.rollback.echo")
+def test_rollback_database_refused_without_previous_image_changes_nothing(
+    mock_echo: Mock, mock_stop: Mock, mock_volume_kept: Mock, migrated_install: Path
+) -> None:
+    save_env_file(migrated_install / MONGO_ROLLBACK_ENV, {"DF_SERVER_IMAGE": ""}, quiet=True)
+
+    with pytest.raises(typer.Exit):
+        rollback_database(migrated_install, discard_postgres_writes=True)
+
+    assert "DF_SERVER_IMAGE" in mock_echo.error.call_args.args[0]
+    assert mock_stop.call_count == 0
+    assert read_env_file(migrated_install / ".env")["DF_DB_BACKEND"] == "postgres"

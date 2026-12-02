@@ -5,14 +5,19 @@
 
 import shutil
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
 from deepfellow.cli.update import update as update_cli
 from deepfellow.common.defaults import (
     DF_INFRA_DIRECTORY,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_PORT,
+    DF_POSTGRES_URL,
+    DF_SERVER_SNAPSHOT_DIRECTORY,
     DOCKER_COMPOSE_CONFIG_FILENAME,
 )
 from deepfellow.common.docker import load_compose_file
@@ -21,7 +26,7 @@ from deepfellow.common.exceptions import InstallError, translate_to_install_erro
 from deepfellow.common.state import state
 from deepfellow.common.system import run
 from deepfellow.infra.update import update as update_infra
-from deepfellow.server.update import update as update_server
+from deepfellow.server.update import update_server
 from deepfellow.server.utils.options import get_default_server_directory
 
 app = typer.Typer()
@@ -58,8 +63,47 @@ def _run_step(step: Callable[[], None]) -> bool:
     return True
 
 
-def _update_components() -> bool:
+@dataclass(frozen=True)
+class ServerMigrationOptions:
+    """The `server update` options for moving a server still on MongoDB to PostgreSQL."""
+
+    migrate_database: bool = False
+    wipe_postgres: bool = False
+    allow_drift: bool = False
+    skip_unmappable: bool = False
+    snapshot_dir: Path = DF_SERVER_SNAPSHOT_DIRECTORY
+    postgres_url: str = DF_POSTGRES_URL
+    postgres_port: int = DF_POSTGRES_PORT
+    postgres_database_name: str = DF_POSTGRES_DB
+    postgres_username: str = ""
+    postgres_password: str = ""
+
+    def flags(self) -> list[str]:
+        """Return them as options of `deepfellow update`, for a new process; the PostgreSQL ones only when given."""
+        flags = ["--migrate-database"] if self.migrate_database else []
+        flags += ["--wipe-postgres"] if self.wipe_postgres else []
+        flags += ["--allow-drift"] if self.allow_drift else []
+        flags += ["--skip-unmappable"] if self.skip_unmappable else []
+        flags += ["--snapshot-dir", self.snapshot_dir.as_posix()]
+        for option, value, default in (
+            ("--postgres-url", self.postgres_url, DF_POSTGRES_URL),
+            ("--postgres-port", str(self.postgres_port), str(DF_POSTGRES_PORT)),
+            ("--postgres-database-name", self.postgres_database_name, DF_POSTGRES_DB),
+            ("--postgres-username", self.postgres_username, ""),
+            ("--postgres-password", self.postgres_password, ""),
+        ):
+            if value != default:
+                flags += [option, value]
+        return flags
+
+    def server_update_kwargs(self) -> dict[str, Any]:
+        """Return them as keyword arguments of `update_server()`."""
+        return asdict(self)
+
+
+def _update_components(migration: ServerMigrationOptions | None = None) -> bool:
     """Update Infra and Server in this process; return whether every attempted step succeeded."""
+    migration = migration or ServerMigrationOptions()
     ok = True
     if DF_INFRA_DIRECTORY.is_dir():
         if _uses_local_image(DF_INFRA_DIRECTORY, "infra"):
@@ -87,17 +131,7 @@ def _update_components() -> bool:
         else:
             ok = (
                 _run_step(
-                    lambda: update_server(
-                        directory=server_directory,
-                        image=None,
-                        local_image=False,
-                        tag=None,
-                        skip_version_check=False,
-                        nightshift=nightshift,
-                        rabbitmq_url=None,
-                        rabbitmq_username="",
-                        rabbitmq_password="",
-                    )
+                    lambda: update_server(server_directory, nightshift=nightshift, **migration.server_update_kwargs())
                 )
                 and ok
             )
@@ -120,14 +154,14 @@ def _global_flags() -> list[str]:
     return flags
 
 
-def _update_components_in_new_process(executable: str) -> bool:
+def _update_components_in_new_process(executable: str, migration: ServerMigrationOptions) -> bool:
     """Run `deepfellow update --skip-cli` as a new process; return whether every step succeeded.
 
     The process inherits the terminal (nothing is captured), so its prompts and errors show as usual.
     When it can't be started at all, the steps run in this process instead, with the previous CLI version.
     """
     try:
-        run([executable, *_global_flags(), "update", "--skip-cli"], raises=UpdateStepsError)
+        run([executable, *_global_flags(), "update", "--skip-cli", *migration.flags()], raises=UpdateStepsError)
     except UpdateStepsError as exc:
         # `run()` chains the original failure: an OSError means the process never started.
         if isinstance(exc.__cause__, OSError):
@@ -135,7 +169,7 @@ def _update_components_in_new_process(executable: str) -> bool:
                 f"Couldn't run the updated CLI ({executable}: {exc}) - "
                 "updating Infra and Server with the previous CLI version."
             )
-            return _update_components()
+            return _update_components(migration)
         echo.error(
             f"Updating Infra and Server with the updated CLI ({executable}) failed, see the output above. "
             "Retry with `deepfellow update --skip-cli`."
@@ -149,6 +183,64 @@ def update(
     skip_cli: Annotated[
         bool, typer.Option("--skip-cli", hidden=True, help="Skip the CLI update and only update Infra and Server.")
     ] = False,
+    migrate_database: Annotated[
+        bool,
+        typer.Option(
+            "--migrate-database",
+            help=(
+                "Don't ask: on a Server still on MongoDB, move the data to PostgreSQL as part of the update - "
+                "required by versions that run on PostgreSQL only, optional before (--yes doesn't answer it; "
+                "non-interactive, the data is moved only with this flag)."
+            ),
+        ),
+    ] = False,
+    wipe_postgres: Annotated[
+        bool,
+        typer.Option(
+            "--wipe-postgres",
+            help="Don't ask: let that move delete what PostgreSQL holds from an earlier one (e.g. one rolled back).",
+        ),
+    ] = False,
+    allow_drift: Annotated[
+        bool,
+        typer.Option(
+            "--allow-drift",
+            help=(
+                "On a Server still on MongoDB: migrate even if MongoDB changed since the snapshot "
+                "(those changes are left out)."
+            ),
+        ),
+    ] = False,
+    skip_unmappable: Annotated[
+        bool,
+        typer.Option(
+            "--skip-unmappable",
+            help=(
+                "On a Server still on MongoDB: migrate even if some documents can't be mapped to PostgreSQL "
+                "(they're skipped)."
+            ),
+        ),
+    ] = False,
+    snapshot_dir: Annotated[
+        Path, typer.Option(help="Directory for the Server's MongoDB snapshot, kept after the migration.")
+    ] = DF_SERVER_SNAPSHOT_DIRECTORY,
+    postgres_url: Annotated[
+        str,
+        typer.Option(
+            help=(
+                "On a Server still on MongoDB: host:port of an external PostgreSQL to move the data to. "
+                "Default: asks whether to add a local one."
+            )
+        ),
+    ] = DF_POSTGRES_URL,
+    postgres_port: Annotated[
+        int, typer.Option(help="Host port to publish the Server's local PostgreSQL on.")
+    ] = DF_POSTGRES_PORT,
+    postgres_database_name: Annotated[
+        str, typer.Option(help="The name of the Server's PostgreSQL database to use")
+    ] = DF_POSTGRES_DB,
+    postgres_username: Annotated[str, typer.Option(help="Username for the Server's PostgreSQL")] = "",
+    postgres_password: Annotated[str, typer.Option(help="Password for the Server's PostgreSQL")] = "",
 ) -> None:
     """Update DeepFellow CLI, Infra, and Server.
 
@@ -157,14 +249,27 @@ def update(
     error. A component pinned to a locally built image (`pull_policy: never`, set by its
     own `--local-image` install/update) is also skipped, rather than overwritten with the
     registry image. If any attempted step fails, `update` exits with a non-zero status
-    after still attempting the remaining steps.
+    after still attempting the remaining steps. A Server still on MongoDB is moved to
+    PostgreSQL as `deepfellow server update` does it, with the same options.
     """
+    migration = ServerMigrationOptions(
+        migrate_database=migrate_database,
+        wipe_postgres=wipe_postgres,
+        allow_drift=allow_drift,
+        skip_unmappable=skip_unmappable,
+        snapshot_dir=snapshot_dir.expanduser().absolute(),
+        postgres_url=postgres_url,
+        postgres_port=postgres_port,
+        postgres_database_name=postgres_database_name,
+        postgres_username=postgres_username,
+        postgres_password=postgres_password,
+    )
     # Modules imported by this process stay at the version from before the CLI updated itself,
     # so after a successful CLI update the Infra and Server steps run in a new `deepfellow`
     # process (`update --skip-cli`) with the updated code. They run in this process when the CLI
     # update failed or the `deepfellow` executable can't be found or started.
     if skip_cli:
-        if not _update_components():
+        if not _update_components(migration):
             raise typer.Exit(1)
         return
 
@@ -172,13 +277,13 @@ def update(
     executable = shutil.which("deepfellow") if cli_ok else None
     if executable is not None:
         echo.debug(f"Running the Infra and Server update with the updated CLI: {executable}")
-        ok = _update_components_in_new_process(executable)
+        ok = _update_components_in_new_process(executable, migration)
     else:
         if cli_ok:
             echo.warning(
                 "The updated `deepfellow` isn't on PATH - updating Infra and Server with the previous CLI version."
             )
-        ok = _update_components() and cli_ok
+        ok = _update_components(migration) and cli_ok
 
     if not ok:
         raise typer.Exit(1)
