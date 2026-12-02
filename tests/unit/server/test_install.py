@@ -26,9 +26,9 @@ from deepfellow.common.defaults import (
     DF_FALKORDB_URL,
     DF_INFRA_DIRECTORY,
     DF_INFRA_DOCKER_NETWORK,
-    DF_MONGO_DB,
-    DF_MONGO_PORT,
-    DF_MONGO_URL,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_PORT,
+    DF_POSTGRES_URL,
     DF_RABBITMQ_URL,
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
@@ -40,7 +40,7 @@ from deepfellow.common.defaults import (
     DOCKER_COMPOSE_RABBITMQ,
     DOCKER_COMPOSE_SERVER_RABBITMQ_ENVS,
     MILVUS_DATABASE_URL,
-    MONGO_DB_INIT_SH,
+    MONGO_ENV_KEYS,
     SSL_CERT_FILE_ENV,
     VectorDBTypeChoice,
 )
@@ -50,6 +50,7 @@ from deepfellow.common.state import state
 from deepfellow.server.install import app
 from deepfellow.server.install import install as install_command
 from deepfellow.server.utils.configure import (
+    DatabaseConfig,
     FalkorDBConfig,
     NightshiftConfig,
     OtelConfig,
@@ -59,6 +60,7 @@ from deepfellow.server.utils.configure import (
 from deepfellow.server.utils.install import (
     _MERGEABLE_FIELDS,
     ALL_INTERFACES_WARNING,
+    DatabaseOptions,
     InstallConfig,
     InstallContext,
     _get_nested_env_value,
@@ -71,7 +73,9 @@ from deepfellow.server.utils.install import (
     expose_ports_to_host,
     install,
     mergeable_field_names,
+    refuse_mongo_reinstall,
     resolve,
+    resolve_database,
 )
 from deepfellow.server.utils.install import inspect as inspect_util
 from deepfellow.server.utils.minio_migration import MIGRATION_SKIPPED_LABEL, MIGRATION_SKIPPED_LABEL_CONFIRMED
@@ -87,7 +91,7 @@ MOCK_ECHO = mock.patch("deepfellow.server.utils.install.echo")
 MOCK_ASSERT_DOCKER = mock.patch("deepfellow.server.utils.install.assert_docker")
 MOCK_ENSURE_DIRECTORY = mock.patch("deepfellow.server.utils.install.ensure_directory")
 MOCK_ENSURE_NETWORK = mock.patch("deepfellow.server.utils.install.ensure_network")
-MOCK_CONFIGURE_MONGO = mock.patch("deepfellow.server.utils.install.configure_mongo")
+MOCK_CONFIGURE_POSTGRES = mock.patch("deepfellow.server.utils.install.configure_postgres")
 MOCK_CONFIGURE_INFRA = mock.patch("deepfellow.server.utils.install.configure_infra")
 MOCK_CONFIGURE_VECTOR_DB = mock.patch("deepfellow.server.utils.install.configure_vector_db")
 MOCK_CONFIGURE_OTEL = mock.patch("deepfellow.server.utils.install.configure_otel")
@@ -166,11 +170,11 @@ def install_kwargs(directory: Path) -> dict[str, Any]:
         "infra_url": "http://infra:8080",
         "infra_api_key": "api-key",
         "docker_network": "deepfellow-network",
-        "mongodb_url": "custom-mongo:27017",
-        "mongodb_port": 27017,
-        "mongodb_database_name": "deepfellow",
-        "mongodb_username": "",
-        "mongodb_password": "",
+        "postgres_url": "custom-postgres:5432",
+        "postgres_port": DF_POSTGRES_PORT,
+        "postgres_database_name": DF_POSTGRES_DB,
+        "postgres_username": "",
+        "postgres_password": "",
         "vectordb_active": False,
         "vectordb_type": VectorDBTypeChoice.qdrant,
         "vectordb_url": "",
@@ -200,11 +204,11 @@ def install_kwargs(directory: Path) -> dict[str, Any]:
 
 
 def configure_install_mocks(
-    mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+    mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
 ) -> None:
     """Set return values required by the install() happy path."""
     mock_echo.prompt.return_value = "deepfellow-network"
-    mock_configure_mongo.return_value = {}
+    mock_configure_postgres.return_value = {}
     mock_configure_infra.return_value = {"DF_INFRA__URL": "http://infra:8080", "DF_INFRA__API_KEY": "api-key"}
     mock_configure_vector_db.return_value = (False, {"DF_VECTOR_DATABASE__PROVIDER__ACTIVE": "0"})
     mock_configure_otel.return_value = mock.Mock(envs={}, docker_compose=None, collector_config=None)
@@ -252,7 +256,7 @@ def test_install_otel_local_and_otel_collector_http_url_are_mutually_exclusive(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -260,7 +264,7 @@ def test_install_writes_log_level_and_plugins_setup_defaults(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -269,7 +273,7 @@ def test_install_writes_log_level_and_plugins_setup_defaults(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**install_kwargs(tmp_path))
@@ -284,7 +288,7 @@ def test_install_writes_log_level_and_plugins_setup_defaults(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -292,7 +296,7 @@ def test_install_writes_given_bind_address_to_env(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -301,7 +305,7 @@ def test_install_writes_given_bind_address_to_env(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**{**install_kwargs(tmp_path), "bind_address": "::1"})
@@ -316,7 +320,7 @@ def test_install_writes_given_bind_address_to_env(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -324,7 +328,7 @@ def test_install_saves_server_url_to_cli_config_when_missing(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -333,7 +337,7 @@ def test_install_saves_server_url_to_cli_config_when_missing(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**install_kwargs(tmp_path))
@@ -347,7 +351,7 @@ def test_install_saves_server_url_to_cli_config_when_missing(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -355,7 +359,7 @@ def test_install_saves_bind_address_server_url_to_cli_config(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -364,7 +368,7 @@ def test_install_saves_bind_address_server_url_to_cli_config(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**{**install_kwargs(tmp_path), "bind_address": "127.0.0.1"})
@@ -377,7 +381,7 @@ def test_install_saves_bind_address_server_url_to_cli_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -385,7 +389,7 @@ def test_install_keeps_existing_server_url_in_cli_config(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -394,7 +398,7 @@ def test_install_keeps_existing_server_url_in_cli_config(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     save_env_file(state.cli_config_file, {"DF_SERVER_URL": "http://remote:9000"})
     state.cli_config = {"df_server_url": "http://remote:9000"}
@@ -410,7 +414,7 @@ def test_install_keeps_existing_server_url_in_cli_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -418,7 +422,7 @@ def test_install_updates_own_server_url_in_cli_config_on_reinstall_with_new_port
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -427,7 +431,7 @@ def test_install_updates_own_server_url_in_cli_config_on_reinstall_with_new_port
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     install(**install_kwargs(tmp_path))
 
@@ -442,7 +446,7 @@ def test_install_updates_own_server_url_in_cli_config_on_reinstall_with_new_port
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -450,7 +454,7 @@ def test_install_keeps_existing_server_url_in_cli_config_on_reinstall_with_new_p
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -459,7 +463,7 @@ def test_install_keeps_existing_server_url_in_cli_config_on_reinstall_with_new_p
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     install(**install_kwargs(tmp_path))
     save_env_file(state.cli_config_file, {"DF_SERVER_URL": "http://remote:9000"})
@@ -476,7 +480,7 @@ def test_install_keeps_existing_server_url_in_cli_config_on_reinstall_with_new_p
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -484,7 +488,7 @@ def test_install_warns_when_published_on_all_interfaces(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -493,7 +497,7 @@ def test_install_warns_when_published_on_all_interfaces(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**install_kwargs(tmp_path))
@@ -506,7 +510,7 @@ def test_install_warns_when_published_on_all_interfaces(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -514,7 +518,7 @@ def test_install_does_not_warn_when_bound_to_one_address(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -523,7 +527,7 @@ def test_install_does_not_warn_when_bound_to_one_address(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**{**install_kwargs(tmp_path), "bind_address": "127.0.0.1"})
@@ -536,7 +540,7 @@ def test_install_does_not_warn_when_bound_to_one_address(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -544,7 +548,7 @@ def test_install_preserves_existing_log_level_and_plugins_setup(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -553,7 +557,7 @@ def test_install_preserves_existing_log_level_and_plugins_setup(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text('DF_LOG_LEVEL=DEBUG\nDF_PLUGINS_SETUP={"df_anonymize_models": ["model-a"]}\n')
 
@@ -569,7 +573,7 @@ def test_install_preserves_existing_log_level_and_plugins_setup(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -577,7 +581,7 @@ def test_install_compose_environment_forwards_log_level_and_plugins_setup(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -586,7 +590,7 @@ def test_install_compose_environment_forwards_log_level_and_plugins_setup(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**install_kwargs(tmp_path))
@@ -603,7 +607,7 @@ def test_install_compose_environment_forwards_log_level_and_plugins_setup(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @mock.patch("deepfellow.server.utils.install.DF_SERVER_STORAGE_DIRECTORY")
@@ -613,7 +617,7 @@ def test_install_translates_storage_directory_oserror_to_install_error(
     mock_storage_directory,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -625,7 +629,7 @@ def test_install_translates_storage_directory_oserror_to_install_error(
     clean InstallError (echo.error + reraise_if_debug -> typer.Exit -> InstallError), not an
     unhandled OSError propagating out of install()."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_storage_directory.mkdir.side_effect = OSError("Permission denied")
 
@@ -641,7 +645,7 @@ def test_install_translates_storage_directory_oserror_to_install_error(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -649,7 +653,7 @@ def test_install_rejects_invalid_plugins_setup(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -658,7 +662,7 @@ def test_install_rejects_invalid_plugins_setup(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_PLUGINS_SETUP=not-json\n")
 
@@ -675,7 +679,7 @@ def test_install_rejects_invalid_plugins_setup(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -683,7 +687,7 @@ def test_install_explicit_infra_api_key_skips_local_infra_env_lookup(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -693,7 +697,7 @@ def test_install_explicit_infra_api_key_skips_local_infra_env_lookup(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(**{**install_kwargs(tmp_path), "infra_api_key": "explicit-key"})
@@ -709,7 +713,7 @@ def test_install_explicit_infra_api_key_skips_local_infra_env_lookup(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -717,7 +721,7 @@ def test_install_falls_back_to_local_infra_env_when_infra_api_key_not_provided(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -727,7 +731,7 @@ def test_install_falls_back_to_local_infra_env_when_infra_api_key_not_provided(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = "infra-env-key"
 
@@ -745,7 +749,7 @@ def test_install_falls_back_to_local_infra_env_when_infra_api_key_not_provided(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -753,7 +757,7 @@ def test_install_empty_string_infra_api_key_falls_back_to_local_infra_env(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -765,7 +769,7 @@ def test_install_empty_string_infra_api_key_falls_back_to_local_infra_env(
     """An explicit but empty --infra-api-key is treated as "not provided", not as an explicit
     override, so the local-infra .env lookup still runs."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = "infra-env-key"
 
@@ -782,7 +786,7 @@ def test_install_empty_string_infra_api_key_falls_back_to_local_infra_env(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -790,7 +794,7 @@ def test_install_infra_api_key_stays_none_when_local_infra_env_lacks_key(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -800,7 +804,7 @@ def test_install_infra_api_key_stays_none_when_local_infra_env_lacks_key(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = None
 
@@ -818,7 +822,7 @@ def test_install_infra_api_key_stays_none_when_local_infra_env_lacks_key(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -826,7 +830,7 @@ def test_install_template_infra_api_key_wins_over_local_infra_env_fallback(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -842,7 +846,7 @@ def test_install_template_infra_api_key_wins_over_local_infra_env_fallback(
     template's value the same way an actual --infra-api-key flag would, silently and without the
     warning every other blocked field gets."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_template.return_value = {
         "config": {"infra_api_key": "templated-api-key"},
@@ -866,7 +870,7 @@ def test_install_template_infra_api_key_wins_over_local_infra_env_fallback(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -874,7 +878,7 @@ def test_install_local_infra_env_fallback_still_applies_when_template_omits_infr
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -888,7 +892,7 @@ def test_install_local_infra_env_fallback_still_applies_when_template_omits_infr
     deepfellow.server.utils.templates.BUILTIN_TEMPLATES) - the local-infra-env fallback must still
     apply in that case, since nothing else supplied a value."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_template.return_value = {"config": {"port": 9999}, "post_start_actions": []}
     mock_env_get.return_value = "infra-env-key"
@@ -906,7 +910,7 @@ def test_install_local_infra_env_fallback_still_applies_when_template_omits_infr
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -914,7 +918,7 @@ def test_install_prior_env_infra_api_key_blocks_local_infra_env_fallback(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -929,7 +933,7 @@ def test_install_prior_env_infra_api_key_blocks_local_infra_env_fallback(
     fallback must not even be consulted; configure_infra()'s own `default=` is what restores the
     prior key."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_INFRA__API_KEY=prior-remote-key\n")
     mock_env_get.return_value = "infra-env-key"
@@ -1521,7 +1525,16 @@ def test_mergeable_fields_paths_reach_real_env_values_for_qdrant(mock_configure_
     )
     env_file = tmp_path / ".env"
     save_env_file(
-        env_file, {"DF_SERVER_PORT": 9001, "DF_INFRA_DOCKER_SUBNET": "custom-network", **infra_env, **vectordb_envs}
+        env_file,
+        {
+            "DF_SERVER_PORT": 9001,
+            "DF_INFRA_DOCKER_SUBNET": "custom-network",
+            **infra_env,
+            **vectordb_envs,
+            "DF_DB_BACKEND": "postgres",
+            "DF_POSTGRES_URL": "db.example:5432",
+            "DF_POSTGRES_DB": "custom-pg-db",
+        },
     )
     original_env_content = read_env_file_to_dict(env_file)
 
@@ -1535,6 +1548,9 @@ def test_mergeable_fields_paths_reach_real_env_values_for_qdrant(mock_configure_
         "embedding_model": "custom-model",
         "embedding_size": "custom-size",
         "vectordb_type": "qdrant",
+        "db_backend": "postgres",
+        "postgres_url": "db.example:5432",
+        "postgres_database_name": "custom-pg-db",
     }
     for key, path in _MERGEABLE_FIELDS:
         assert _get_nested_env_value(original_env_content, path) == expected[key]
@@ -1565,7 +1581,16 @@ def test_mergeable_fields_paths_reach_real_env_values_for_milvus(mock_configure_
     )
     env_file = tmp_path / ".env"
     save_env_file(
-        env_file, {"DF_SERVER_PORT": 9001, "DF_INFRA_DOCKER_SUBNET": "custom-network", **infra_env, **vectordb_envs}
+        env_file,
+        {
+            "DF_SERVER_PORT": 9001,
+            "DF_INFRA_DOCKER_SUBNET": "custom-network",
+            **infra_env,
+            **vectordb_envs,
+            "DF_DB_BACKEND": "postgres",
+            "DF_POSTGRES_URL": "db.example:5432",
+            "DF_POSTGRES_DB": "custom-pg-db",
+        },
     )
     original_env_content = read_env_file_to_dict(env_file)
 
@@ -1579,6 +1604,9 @@ def test_mergeable_fields_paths_reach_real_env_values_for_milvus(mock_configure_
         "embedding_model": "custom-model",
         "embedding_size": "custom-size",
         "vectordb_type": "milvus",
+        "db_backend": "postgres",
+        "postgres_url": "db.example:5432",
+        "postgres_database_name": "custom-pg-db",
     }
     for key, path in _MERGEABLE_FIELDS:
         assert _get_nested_env_value(original_env_content, path) == expected[key]
@@ -1623,7 +1651,7 @@ def test_expose_ports_to_host_leaves_existing_ports_unchanged_when_both_present(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -1631,7 +1659,7 @@ def test_install_rejects_invalid_log_level(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -1640,7 +1668,7 @@ def test_install_rejects_invalid_log_level(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_LOG_LEVEL=verbose-9\n")
 
@@ -1781,7 +1809,7 @@ def test_mergeable_field_names_are_real_command_parameters():
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ENSURE_DIRECTORY
 @MOCK_ASSERT_DOCKER
@@ -1791,7 +1819,7 @@ def test_install_defaults_resolve_to_real_values_when_arguments_omitted(
     mock_assert_docker,
     mock_ensure_directory,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -1802,7 +1830,7 @@ def test_install_defaults_resolve_to_real_values_when_arguments_omitted(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_get_newest_image_tag.return_value = "deepfellow/server:1.2.3"
 
@@ -1812,11 +1840,11 @@ def test_install_defaults_resolve_to_real_values_when_arguments_omitted(
     assert env_values["DF_SERVER_PORT"] == DF_SERVER_PORT
     assert env_values["DF_SERVER_IMAGE"] == "deepfellow/server:1.2.3"
     assert not any(isinstance(value, OptionInfo) for value in env_values.values())
-    mongo_args = mock_configure_mongo.call_args[0]
-    assert mongo_args[4] == DF_MONGO_URL
-    assert mongo_args[5] == DF_MONGO_DB
-    assert mongo_args[7] == DF_MONGO_PORT
-    assert not any(isinstance(value, OptionInfo) for value in mongo_args)
+    postgres_args = mock_configure_postgres.call_args[0]
+    assert postgres_args[4] == DF_POSTGRES_URL
+    assert postgres_args[5] == DF_POSTGRES_DB
+    assert postgres_args[7] == DF_POSTGRES_PORT
+    assert not any(isinstance(value, OptionInfo) for value in postgres_args)
     vectordb_args = mock_configure_vector_db.call_args[0]
     assert vectordb_args[2] == int(bool(DEFAULT_VECTOR_DATABASE["provider"]["active"]))
     assert vectordb_args[3] == DEFAULT_VECTOR_DATABASE_TYPE
@@ -1828,7 +1856,7 @@ def test_install_defaults_resolve_to_real_values_when_arguments_omitted(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -1836,7 +1864,7 @@ def test_install_reads_prior_vectordb_type_as_default_for_reconfigure_prompt(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -1850,7 +1878,7 @@ def test_install_reads_prior_vectordb_type_as_default_for_reconfigure_prompt(
     so a reconfigure's interactive prompt defaults to the type actually configured, instead of
     silently falling back to the CLI/template value every time."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_VECTOR_DATABASE__PROVIDER__TYPE=milvus\n")
 
@@ -1864,7 +1892,7 @@ def test_install_reads_prior_vectordb_type_as_default_for_reconfigure_prompt(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -1872,7 +1900,7 @@ def test_install_falls_back_to_default_vectordb_type_when_prior_env_value_is_fla
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -1884,7 +1912,7 @@ def test_install_falls_back_to_default_vectordb_type_when_prior_env_value_is_fla
     env_to_dict produces) must read back as "not found" and fall back to the CLI/template default,
     not raise AttributeError from treating a plain string as a nested dict."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_VECTOR_DATABASE=not-a-dict\n")
 
@@ -1898,7 +1926,7 @@ def test_install_falls_back_to_default_vectordb_type_when_prior_env_value_is_fla
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -1906,7 +1934,7 @@ def test_install_accepts_builtin_suite_template_config_without_crashing(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -1917,7 +1945,7 @@ def test_install_accepts_builtin_suite_template_config_without_crashing(
     """Regression test for BUILTIN_TEMPLATES["suite"]["config"]["vectordb_type"] once being a
     plain string: install() calls vectordb_type.value, so splatting that config in must not crash."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(directory=tmp_path, force_install=True, **BUILTIN_TEMPLATES["suite"]["config"])
@@ -1937,18 +1965,18 @@ def test_install_directory_defaults_to_df_server_directory():
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ECHO
 def test_resolve_keeps_previous_metrics_when_confirmed(
     mock_echo: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_echo.confirm.return_value = True
     context = InstallContext(
@@ -1978,11 +2006,11 @@ def test_resolve_keeps_previous_metrics_when_confirmed(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ECHO
 def test_resolve_regenerates_metrics_when_not_confirmed(
     mock_echo: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -1990,7 +2018,7 @@ def test_resolve_regenerates_metrics_when_not_confirmed(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_echo.confirm.return_value = False
     mock_generate_password.side_effect = ["new-user", "new-pass"]
@@ -2019,213 +2047,6 @@ def test_resolve_regenerates_metrics_when_not_confirmed(
     assert mock_generate_password.call_args_list == [mock.call(8), mock.call(12)]
 
 
-# .env of an install from before the least-privilege MongoDB account: root account as the server's.
-LEGACY_MONGO_ENV_CONTENT = {"df_mongo_user": "root-user", "df_mongo_password": "root-pass", "df_mongo_db": "deepfellow"}
-# .env as migrate_mongo_to_app_user() leaves it: root account kept apart, a new one for the server.
-MIGRATED_MONGO_ENV_FILE = (
-    "DF_MONGO_USER=app-user\n"
-    "DF_MONGO_PASSWORD=app-pass\n"
-    "DF_MONGO_DB=deepfellow\n"
-    "DF_MONGO_INITDB_ROOT_USERNAME=root-user\n"
-    "DF_MONGO_INITDB_ROOT_PASSWORD=root-pass\n"
-)
-
-
-def mongo_context(directory: Path, original_env_content: dict[str, Any]) -> InstallContext:
-    """Build an InstallContext for calling resolve() directly over a prior install's `.env`."""
-    return InstallContext(
-        resolved_template=None,
-        directory=directory,
-        image="deepfellow/server:1.2.3",
-        original_env_content=original_env_content,
-        log_level="INFO",
-        plugins_setup="{}",
-    )
-
-
-def local_mongo_resolve_kwargs(directory: Path) -> dict[str, Any]:
-    """Build explicit arguments for calling resolve() directly with a local MongoDB."""
-    kwargs = install_kwargs(directory)
-    for key in ("directory", "image", "force_install", "template", "admin_name", "admin_email", "admin_password"):
-        del kwargs[key]
-    kwargs["mongodb_url"] = DF_MONGO_URL
-    kwargs["mongodb_database_name"] = DF_MONGO_DB
-    return kwargs
-
-
-@MOCK_REMOVE_VOLUME
-@MOCK_VOLUME_EXISTS
-@MOCK_RESOLVE_COMPOSE_VOLUME_NAME
-@MOCK_MIGRATE_MONGO_TO_APP_USER
-@MOCK_IS_LEGACY_MONGO_INSTALL
-@MOCK_CONFIGURE_OTEL
-@MOCK_CONFIGURE_VECTOR_DB
-@MOCK_CONFIGURE_INFRA
-@MOCK_ECHO
-def test_resolve_migrates_legacy_mongo_install_and_keeps_its_accounts(
-    mock_echo: Mock,
-    mock_configure_infra: Mock,
-    mock_configure_vector_db: Mock,
-    mock_configure_otel: Mock,
-    mock_is_legacy_mongo_install: Mock,
-    mock_migrate_mongo_to_app_user: Mock,
-    mock_resolve_compose_volume_name: Mock,
-    mock_volume_exists: Mock,
-    mock_remove_volume: Mock,
-    tmp_path: Path,
-) -> None:
-    configure_install_mocks(mock_echo, Mock(), mock_configure_infra, mock_configure_vector_db, mock_configure_otel)
-    mock_echo.confirm.return_value = True
-    mock_is_legacy_mongo_install.return_value = True
-    mock_migrate_mongo_to_app_user.return_value = True
-    mock_resolve_compose_volume_name.return_value = "deepfellow_mongo"
-    mock_volume_exists.return_value = True
-    (tmp_path / ".env").write_text(MIGRATED_MONGO_ENV_FILE)
-
-    config = resolve(mongo_context(tmp_path, LEGACY_MONGO_ENV_CONTENT), **local_mongo_resolve_kwargs(tmp_path))
-
-    assert mock_is_legacy_mongo_install.call_args == mock.call(tmp_path)
-    assert mock_migrate_mongo_to_app_user.call_count == 1
-    assert mock_migrate_mongo_to_app_user.call_args == mock.call(tmp_path)
-    assert mock_remove_volume.call_count == 0
-    assert config.custom_mongo_db_server is False
-    assert config.mongo_env["DF_MONGO_INITDB_ROOT_USERNAME"] == "root-user"
-    assert config.mongo_env["DF_MONGO_INITDB_ROOT_PASSWORD"] == "root-pass"
-    assert config.mongo_env["DF_MONGO_USER"] == "app-user"
-    assert config.mongo_env["DF_MONGO_PASSWORD"] == "app-pass"
-
-
-@MOCK_REMOVE_VOLUME
-@MOCK_VOLUME_EXISTS
-@MOCK_RESOLVE_COMPOSE_VOLUME_NAME
-@MOCK_MIGRATE_MONGO_TO_APP_USER
-@MOCK_IS_LEGACY_MONGO_INSTALL
-@MOCK_CONFIGURE_OTEL
-@MOCK_CONFIGURE_VECTOR_DB
-@MOCK_CONFIGURE_INFRA
-@MOCK_ECHO
-def test_resolve_keeps_mongo_volume_of_legacy_install_with_yes(
-    mock_echo: Mock,
-    mock_configure_infra: Mock,
-    mock_configure_vector_db: Mock,
-    mock_configure_otel: Mock,
-    mock_is_legacy_mongo_install: Mock,
-    mock_migrate_mongo_to_app_user: Mock,
-    mock_resolve_compose_volume_name: Mock,
-    mock_volume_exists: Mock,
-    mock_remove_volume: Mock,
-    tmp_path: Path,
-) -> None:
-    configure_install_mocks(mock_echo, Mock(), mock_configure_infra, mock_configure_vector_db, mock_configure_otel)
-    state.yes = True
-    mock_echo.confirm.return_value = True
-    mock_is_legacy_mongo_install.return_value = True
-    mock_migrate_mongo_to_app_user.return_value = True
-    mock_resolve_compose_volume_name.return_value = "deepfellow_mongo"
-    mock_volume_exists.return_value = True
-    (tmp_path / ".env").write_text(MIGRATED_MONGO_ENV_FILE)
-
-    config = resolve(mongo_context(tmp_path, LEGACY_MONGO_ENV_CONTENT), **local_mongo_resolve_kwargs(tmp_path))
-
-    assert mock_migrate_mongo_to_app_user.call_count == 1
-    assert mock_remove_volume.call_count == 0
-    assert config.mongo_env["DF_MONGO_INITDB_ROOT_USERNAME"] == "root-user"
-    assert config.mongo_env["DF_MONGO_USER"] == "app-user"
-
-
-@MOCK_CONFIGURE_MONGO
-@MOCK_MIGRATE_MONGO_TO_APP_USER
-@MOCK_IS_LEGACY_MONGO_INSTALL
-@MOCK_CONFIGURE_OTEL
-@MOCK_CONFIGURE_VECTOR_DB
-@MOCK_CONFIGURE_INFRA
-@MOCK_ECHO
-def test_resolve_aborts_when_legacy_mongo_migration_fails(
-    mock_echo: Mock,
-    mock_configure_infra: Mock,
-    mock_configure_vector_db: Mock,
-    mock_configure_otel: Mock,
-    mock_is_legacy_mongo_install: Mock,
-    mock_migrate_mongo_to_app_user: Mock,
-    mock_configure_mongo: Mock,
-    tmp_path: Path,
-) -> None:
-    configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
-    )
-    mock_echo.confirm.return_value = True
-    mock_is_legacy_mongo_install.return_value = True
-    mock_migrate_mongo_to_app_user.return_value = False
-
-    with pytest.raises(InstallError, match="deepfellow server update"):
-        resolve(mongo_context(tmp_path, LEGACY_MONGO_ENV_CONTENT), **local_mongo_resolve_kwargs(tmp_path))
-
-    assert mock_migrate_mongo_to_app_user.call_count == 1
-    assert mock_configure_mongo.call_count == 0
-
-
-@MOCK_CONFIGURE_MONGO
-@MOCK_MIGRATE_MONGO_TO_APP_USER
-@MOCK_IS_LEGACY_MONGO_INSTALL
-@MOCK_CONFIGURE_OTEL
-@MOCK_CONFIGURE_VECTOR_DB
-@MOCK_CONFIGURE_INFRA
-@MOCK_ECHO
-def test_resolve_skips_mongo_migration_for_install_with_least_privilege_account(
-    mock_echo: Mock,
-    mock_configure_infra: Mock,
-    mock_configure_vector_db: Mock,
-    mock_configure_otel: Mock,
-    mock_is_legacy_mongo_install: Mock,
-    mock_migrate_mongo_to_app_user: Mock,
-    mock_configure_mongo: Mock,
-    tmp_path: Path,
-) -> None:
-    configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
-    )
-    mock_echo.confirm.return_value = True
-    mock_is_legacy_mongo_install.return_value = False
-    original_env_content = {"df_mongo_user": "app-user", "df_mongo_initdb_root_username": "root-user"}
-
-    resolve(mongo_context(tmp_path, original_env_content), **local_mongo_resolve_kwargs(tmp_path))
-
-    assert mock_is_legacy_mongo_install.call_count == 1
-    assert mock_migrate_mongo_to_app_user.call_count == 0
-    assert mock_configure_mongo.call_count == 1
-    assert mock_configure_mongo.call_args.args[6] == original_env_content
-
-
-@MOCK_CONFIGURE_MONGO
-@MOCK_MIGRATE_MONGO_TO_APP_USER
-@MOCK_IS_LEGACY_MONGO_INSTALL
-@MOCK_CONFIGURE_OTEL
-@MOCK_CONFIGURE_VECTOR_DB
-@MOCK_CONFIGURE_INFRA
-@MOCK_ECHO
-def test_resolve_skips_mongo_migration_for_custom_mongo(
-    mock_echo: Mock,
-    mock_configure_infra: Mock,
-    mock_configure_vector_db: Mock,
-    mock_configure_otel: Mock,
-    mock_is_legacy_mongo_install: Mock,
-    mock_migrate_mongo_to_app_user: Mock,
-    mock_configure_mongo: Mock,
-    tmp_path: Path,
-) -> None:
-    configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
-    )
-    kwargs = local_mongo_resolve_kwargs(tmp_path)
-    kwargs["mongodb_url"] = "custom-mongo:27017"
-
-    config = resolve(mongo_context(tmp_path, LEGACY_MONGO_ENV_CONTENT), **kwargs)
-
-    assert config.custom_mongo_db_server is True
-    assert mock_is_legacy_mongo_install.call_count == 0
-    assert mock_migrate_mongo_to_app_user.call_count == 0
-
-
 @pytest.fixture
 def install_config(tmp_path: Path) -> InstallConfig:
     return InstallConfig(
@@ -2237,13 +2058,17 @@ def install_config(tmp_path: Path) -> InstallConfig:
         plugins_setup="{}",
         metrics_username="metrics-user",
         metrics_password="metrics-pass",
-        mongo_env={
-            "DF_MONGO_URL": DF_MONGO_URL,
-            "DF_MONGO_USER": "mongo-user",
-            "DF_MONGO_PASSWORD": "mongo-pass",
-            "DF_MONGO_DB": DF_MONGO_DB,
-        },
-        custom_mongo_db_server=False,
+        database=DatabaseConfig(
+            envs={
+                "DF_DB_BACKEND": "postgres",
+                "DF_POSTGRES_URL": DF_POSTGRES_URL,
+                "DF_POSTGRES_USER": "pg-user",
+                "DF_POSTGRES_PASSWORD": "pg-password",
+                "DF_POSTGRES_DB": DF_POSTGRES_DB,
+                "DF_POSTGRES_PORT": "5432",
+            },
+            local=True,
+        ),
         infra_env={"DF_INFRA__URL": "http://infra:8080", "DF_INFRA__API_KEY": "infra-api-key"},
         vectordb_envs={"DF_VECTOR_DATABASE__PROVIDER__ACTIVE": "0"},
         is_vectordb_active=False,
@@ -2319,7 +2144,7 @@ def test_apply_writes_expected_env_values(
     assert env_values["DF_METRICS_PASSWORD"] == install_config.metrics_password
     assert env_values["DF_LOG_LEVEL"] == install_config.log_level
     assert env_values["DF_PLUGINS_SETUP"] == install_config.plugins_setup
-    assert env_values["DF_MONGO_USER"] == install_config.mongo_env["DF_MONGO_USER"]
+    assert env_values["DF_POSTGRES_USER"] == install_config.database.envs["DF_POSTGRES_USER"]
     assert env_values["DF_INFRA__URL"] == install_config.infra_env["DF_INFRA__URL"]
     assert env_values["DF_VECTOR_DATABASE__PROVIDER__ACTIVE"] == "0"
 
@@ -2871,7 +2696,7 @@ def test_apply_persists_confirmed_label_from_resume_config_even_when_apply_itsel
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @mock.patch("deepfellow.server.utils.install.should_keep_existing_minio")
 @mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
 @mock.patch("deepfellow.server.utils.install.find_legacy_minio_service")
@@ -2881,7 +2706,7 @@ def test_resolve_asks_keep_or_migrate_decision_when_legacy_minio_found(
     mock_find_legacy: Mock,
     mock_ensure_not_running: Mock,
     mock_should_keep: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -2890,7 +2715,7 @@ def test_resolve_asks_keep_or_migrate_decision_when_legacy_minio_found(
     """The keep/migrate decision (and any prompt it needs) is made in resolve(), not apply() -
     apply() is documented, and relied upon, as prompt-free."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (
         False,
@@ -2930,7 +2755,7 @@ def test_resolve_asks_keep_or_migrate_decision_when_legacy_minio_found(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @mock.patch("deepfellow.server.utils.install.should_keep_existing_minio")
 @mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
 @mock.patch("deepfellow.server.utils.install.find_legacy_minio_service")
@@ -2940,7 +2765,7 @@ def test_resolve_leaves_migration_unconfirmed_when_migrate_is_chosen(
     mock_find_legacy: Mock,
     mock_ensure_not_running: Mock,
     mock_should_keep: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -2949,7 +2774,7 @@ def test_resolve_leaves_migration_unconfirmed_when_migrate_is_chosen(
     """`legacy_minio_keep_confirmed` only ever means anything for a "keep" decision - choosing to
     migrate instead must leave it `False`."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (
         False,
@@ -2983,7 +2808,7 @@ def test_resolve_leaves_migration_unconfirmed_when_migrate_is_chosen(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @mock.patch("deepfellow.server.utils.install.should_keep_existing_minio")
 @mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
 @mock.patch("deepfellow.server.utils.install.find_legacy_minio_service")
@@ -2993,7 +2818,7 @@ def test_resolve_does_not_mark_the_non_interactive_default_keep_decision_as_conf
     mock_find_legacy: Mock,
     mock_ensure_not_running: Mock,
     mock_should_keep: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -3003,7 +2828,7 @@ def test_resolve_does_not_mark_the_non_interactive_default_keep_decision_as_conf
     not be captured as a confirmed decision, or `apply()` would persist a permanent skip-prompt
     label from an unattended default nobody actually chose."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (
         False,
@@ -3041,7 +2866,7 @@ def test_resolve_does_not_mark_the_non_interactive_default_keep_decision_as_conf
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
 @mock.patch("deepfellow.server.utils.install.find_legacy_minio_service")
 @MOCK_ECHO
@@ -3049,7 +2874,7 @@ def test_resolve_skips_legacy_minio_check_when_no_legacy_service_found(
     mock_echo: Mock,
     mock_find_legacy: Mock,
     mock_ensure_not_running: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -3057,7 +2882,7 @@ def test_resolve_skips_legacy_minio_check_when_no_legacy_service_found(
 ) -> None:
     """A fresh SeaweedFS install (or a first-ever milvus install) has nothing to resolve."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (
         False,
@@ -3091,7 +2916,7 @@ def test_resolve_skips_legacy_minio_check_when_no_legacy_service_found(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
 @mock.patch("deepfellow.server.utils.install.find_legacy_minio_service")
 @MOCK_ECHO
@@ -3099,14 +2924,14 @@ def test_resolve_exits_when_legacy_minio_is_still_running(
     mock_echo: Mock,
     mock_find_legacy: Mock,
     mock_ensure_not_running: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (
         False,
@@ -3194,7 +3019,7 @@ def test_apply_filters_vectordb_envs_from_compose_environment_when_inactive(
 @mock.patch("deepfellow.server.utils.install.ensure_network")
 @mock.patch("deepfellow.server.utils.install.save_env_file")
 @mock.patch("deepfellow.server.utils.install.echo")
-def test_apply_adds_default_mongo_service_when_not_custom(
+def test_apply_adds_default_postgres_service_when_not_custom(
     mock_echo: Mock,
     mock_save_env: Mock,
     mock_ensure_network: Mock,
@@ -3203,17 +3028,14 @@ def test_apply_adds_default_mongo_service_when_not_custom(
     mock_run: Mock,
     install_config: InstallConfig,
 ) -> None:
-    install_config.custom_mongo_db_server = False
+    install_config.database.local = True
 
     apply(install_config)
 
     compose_dict = mock_save_compose.call_args[0][0]
-    assert "mongo" in compose_dict["services"]
-    assert "mongo" in compose_dict["volumes"]
-    assert compose_dict["services"]["server"]["depends_on"]["mongo"] == {"condition": "service_healthy"}
-    assert compose_dict["services"]["mongo"]["ports"] == [
-        "${DF_INTERNAL_BIND_ADDRESS-127.0.0.1}:${DF_MONGO_PORT}:27017"
-    ]
+    assert "postgres" in compose_dict["services"]
+    assert "postgres" in compose_dict["volumes"]
+    assert compose_dict["services"]["server"]["depends_on"]["postgres"] == {"condition": "service_healthy"}
 
 
 @mock.patch("deepfellow.server.utils.install.run")
@@ -3243,7 +3065,7 @@ def test_apply_publishes_server_port_on_server_bind_address(
 @mock.patch("deepfellow.server.utils.install.ensure_network")
 @mock.patch("deepfellow.server.utils.install.save_env_file")
 @mock.patch("deepfellow.server.utils.install.echo")
-def test_apply_does_not_add_mongo_service_when_custom(
+def test_apply_does_not_add_postgres_service_when_custom(
     mock_echo: Mock,
     mock_save_env: Mock,
     mock_ensure_network: Mock,
@@ -3252,12 +3074,13 @@ def test_apply_does_not_add_mongo_service_when_custom(
     mock_run: Mock,
     install_config: InstallConfig,
 ) -> None:
-    install_config.custom_mongo_db_server = True
+    install_config.database.local = False
 
     apply(install_config)
 
     compose_dict = mock_save_compose.call_args[0][0]
-    assert "mongo" not in compose_dict["services"]
+    assert "postgres" not in compose_dict["services"]
+    assert "DF_POSTGRES_URL=${DF_POSTGRES_URL}" in compose_dict["services"]["server"]["environment"]
 
 
 @mock.patch("deepfellow.server.utils.install.run")
@@ -3276,10 +3099,10 @@ def test_apply_omits_depends_on_when_every_backing_service_is_external_or_inacti
     install_config: InstallConfig,
 ) -> None:
     """Every other apply() test has at least one locally-managed service contributing to
-    depends_on (Mongo by default in the fixture, or Nightshift's local RabbitMQ) - this covers the
-    `if depends_on:` false branch, where custom Mongo, inactive VectorDB/FalkorDB/OTel, and an
+    depends_on (PostgreSQL by default in the fixture, or Nightshift's local RabbitMQ) - this covers the
+    `if depends_on:` false branch, where an external PostgreSQL, inactive VectorDB/FalkorDB/OTel, and an
     external RabbitMQ together leave nothing for the server to depend on."""
-    install_config.custom_mongo_db_server = True
+    install_config.database.local = False
     install_config.nightshift = NightshiftConfig(
         envs={"DF_NIGHTSHIFT_MODE": "always", "DF_RABBITMQ_URL": "external:5672"},
         docker_compose={},
@@ -3289,87 +3112,6 @@ def test_apply_omits_depends_on_when_every_backing_service_is_external_or_inacti
 
     compose_dict = mock_save_compose.call_args[0][0]
     assert "depends_on" not in compose_dict["services"]["server"]
-
-
-@mock.patch("deepfellow.server.utils.install.run")
-@mock.patch("deepfellow.server.utils.install.save_compose_file")
-@mock.patch("deepfellow.server.utils.install.add_network_to_service")
-@mock.patch("deepfellow.server.utils.install.ensure_network")
-@mock.patch("deepfellow.server.utils.install.save_env_file")
-@mock.patch("deepfellow.server.utils.install.echo")
-def test_apply_writes_init_mongo_script_when_not_custom(
-    mock_echo: Mock,
-    mock_save_env: Mock,
-    mock_ensure_network: Mock,
-    mock_add_network: Mock,
-    mock_save_compose: Mock,
-    mock_run: Mock,
-    install_config: InstallConfig,
-) -> None:
-    """init-mongo.sh is written here, by apply() itself - not by resolve()'s configure_mongo() -
-    so a self-healing repair (which reapplies a config already resolved earlier, without calling
-    resolve() again) still recreates this bind-mount source, instead of silently leaving Mongo
-    without its create-user script (the exact regression this test guards against)."""
-    install_config.custom_mongo_db_server = False
-
-    apply(install_config)
-
-    init_script = install_config.directory / "init-mongo.sh"
-    assert init_script.read_text() == MONGO_DB_INIT_SH
-    assert (init_script.stat().st_mode & 0o777) == 0o755
-
-
-@mock.patch("deepfellow.server.utils.install.run")
-@mock.patch("deepfellow.server.utils.install.save_compose_file")
-@mock.patch("deepfellow.server.utils.install.add_network_to_service")
-@mock.patch("deepfellow.server.utils.install.ensure_network")
-@mock.patch("deepfellow.server.utils.install.save_env_file")
-@mock.patch("deepfellow.server.utils.install.echo")
-def test_apply_does_not_write_init_mongo_script_when_custom(
-    mock_echo: Mock,
-    mock_save_env: Mock,
-    mock_ensure_network: Mock,
-    mock_add_network: Mock,
-    mock_save_compose: Mock,
-    mock_run: Mock,
-    install_config: InstallConfig,
-) -> None:
-    install_config.custom_mongo_db_server = True
-
-    apply(install_config)
-
-    assert not (install_config.directory / "init-mongo.sh").exists()
-
-
-@mock.patch("deepfellow.server.utils.install.run")
-@mock.patch("deepfellow.server.utils.install.save_compose_file")
-@mock.patch("deepfellow.server.utils.install.add_network_to_service")
-@mock.patch("deepfellow.server.utils.install.ensure_network")
-@mock.patch("deepfellow.server.utils.install.save_env_file")
-@mock.patch("deepfellow.server.utils.install.echo")
-def test_apply_exits_when_init_mongo_script_write_fails(
-    mock_echo: Mock,
-    mock_save_env: Mock,
-    mock_ensure_network: Mock,
-    mock_add_network: Mock,
-    mock_save_compose: Mock,
-    mock_run: Mock,
-    install_config: InstallConfig,
-) -> None:
-    install_config.custom_mongo_db_server = False
-    init_script = install_config.directory / "init-mongo.sh"
-
-    def fake_write_text(self: Path, *args: Any, **kwargs: Any) -> int:
-        if self == init_script:
-            raise OSError("Permission denied")
-        return len(args[0]) if args else 0
-
-    with mock.patch.object(Path, "write_text", autospec=True, side_effect=fake_write_text), pytest.raises(typer.Exit):
-        apply(install_config)
-
-    assert mock_echo.error.call_count == 1
-    assert mock_echo.error.call_args == mock.call(f"Unable to write {init_script.as_posix()}: Permission denied.")
-    assert mock_save_compose.call_count == 0
 
 
 @mock.patch("deepfellow.server.utils.install.run")
@@ -3717,11 +3459,11 @@ def test_apply_adds_default_rabbitmq_and_nightshift_service(
     # and every durable queue (i.e. everything waiting for the next shift) is gone.
     assert compose_dict["services"]["rabbitmq"]["hostname"] == "rabbitmq"
     assert compose_dict["services"]["server"]["depends_on"]["rabbitmq"] == {"condition": "service_healthy"}
-    # nightshift's own boot sequence needs Mongo just as much as the server does (the `install_config`
-    # fixture has a locally-managed Mongo, so it's present in the shared `depends_on` dict too).
+    # nightshift's own boot sequence needs PostgreSQL just as much as the server does (the `install_config`
+    # fixture has a locally-managed PostgreSQL, so it's present in the shared `depends_on` dict too).
     assert compose_dict["services"]["nightshift"]["depends_on"] == {
         "rabbitmq": {"condition": "service_healthy"},
-        "mongo": {"condition": "service_healthy"},
+        "postgres": {"condition": "service_healthy"},
     }
     for env in DOCKER_COMPOSE_SERVER_RABBITMQ_ENVS:
         assert env in compose_dict["services"]["server"]["environment"]
@@ -3770,7 +3512,7 @@ def test_apply_puts_nightshift_on_the_server_network(
     mock_run: Mock,
     install_config: InstallConfig,
 ) -> None:
-    """Without the server's network, Nightshift can't resolve mongo/rabbitmq and keeps restarting."""
+    """Without the server's network, Nightshift can't resolve postgres/rabbitmq and keeps restarting."""
     apply(install_config)
 
     services = mock_save_compose.call_args[0][0]["services"]
@@ -3986,9 +3728,9 @@ def test_apply_skips_local_rabbitmq_but_still_adds_nightshift_worker_when_extern
     assert "rabbitmq_data" not in compose_dict["volumes"]
     assert "nightshift" in compose_dict["services"]
     # An external RabbitMQ has no "rabbitmq" service in this compose.yaml at all - depending on it
-    # would reference an undefined service and fail `docker compose` validation outright. Mongo is
+    # would reference an undefined service and fail `docker compose` validation outright. PostgreSQL is
     # still locally managed by the `install_config` fixture though, so that dependency remains.
-    assert compose_dict["services"]["nightshift"]["depends_on"] == {"mongo": {"condition": "service_healthy"}}
+    assert compose_dict["services"]["nightshift"]["depends_on"] == {"postgres": {"condition": "service_healthy"}}
     assert "rabbitmq" not in compose_dict["services"]["server"].get("depends_on", {})
 
 
@@ -4396,7 +4138,7 @@ def test_apply_dev_mode_publishes_every_internal_port_on_internal_bind_address(
     internal_ports = {
         name: service["ports"] for name, service in services.items() if name != "server" and "ports" in service
     }
-    assert set(internal_ports) == {"etcd", "seaweedfs", "milvus", "mongo", "falkordb", "rabbitmq"}
+    assert set(internal_ports) == {"etcd", "seaweedfs", "milvus", "postgres", "falkordb", "rabbitmq"}
     for ports in internal_ports.values():
         assert all(port.startswith("${DF_INTERNAL_BIND_ADDRESS-127.0.0.1}:") for port in ports)
 
@@ -4558,7 +4300,7 @@ def test_apply_prints_auto_start_hint_when_will_auto_start(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4566,7 +4308,7 @@ def test_install_resolves_template_when_given(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4576,7 +4318,7 @@ def test_install_resolves_template_when_given(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_template.return_value = {"config": {}, "post_start_actions": []}
 
@@ -4592,7 +4334,7 @@ def test_install_resolves_template_when_given(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4600,7 +4342,7 @@ def test_install_merges_template_config_when_cli_args_are_still_default(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4610,7 +4352,7 @@ def test_install_merges_template_config_when_cli_args_are_still_default(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     template_config = {
         "port": 9999,
@@ -4661,7 +4403,7 @@ def test_install_merges_template_config_when_cli_args_are_still_default(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4669,7 +4411,7 @@ def test_install_explicit_cli_arg_wins_over_template_config(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4679,7 +4421,7 @@ def test_install_explicit_cli_arg_wins_over_template_config(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     template_config = {"docker_network": "templated-net", "infra_url": "http://templated-infra:9999"}
     mock_resolve_template.return_value = {"config": template_config, "post_start_actions": []}
@@ -4708,7 +4450,7 @@ def test_install_explicit_cli_arg_wins_over_template_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4716,7 +4458,7 @@ def test_install_preserves_prior_env_value_over_template_config(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4728,7 +4470,7 @@ def test_install_preserves_prior_env_value_over_template_config(
     # Regression test: a template must not silently discard a value a prior install already
     # configured in .env, even when the CLI arg for that field is still at its own default.
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_INFRA_DOCKER_SUBNET=existing-net\nDF_INFRA__URL=http://existing-infra:8086\n")
     template_config = {"docker_network": "templated-net", "infra_url": "http://templated-infra:9999"}
@@ -4761,7 +4503,7 @@ def test_install_preserves_prior_env_value_over_template_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4769,7 +4511,7 @@ def test_install_preserves_prior_config_json_value_over_template_config(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4784,7 +4526,7 @@ def test_install_preserves_prior_config_json_value_over_template_config(
     .env alone would see it as "unset" - and the real config.json value, not a hardcoded default,
     must be what's actually used downstream."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").touch()  # config.json is only consulted once a prior .env is confirmed
     mock_read_config_json_settings.return_value = {
@@ -4821,7 +4563,7 @@ def test_install_preserves_prior_config_json_value_over_template_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4829,7 +4571,7 @@ def test_install_preserves_prior_env_vectordb_type_over_template_config(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4842,7 +4584,7 @@ def test_install_preserves_prior_env_vectordb_type_over_template_config(
     _merge_template_config()) - resolve() must convert it back to a VectorDBTypeChoice before using
     its `.value`, not just before checking `key in already_resolved`."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_VECTOR_DATABASE__PROVIDER__TYPE=qdrant\n")
     template_config = {"vectordb_type": VectorDBTypeChoice.milvus}
@@ -4865,7 +4607,7 @@ def test_install_preserves_prior_env_vectordb_type_over_template_config(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4873,7 +4615,7 @@ def test_install_restores_prior_port_when_no_template_given(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4882,7 +4624,7 @@ def test_install_restores_prior_port_when_no_template_given(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_SERVER_PORT=9500\n")
 
@@ -4898,7 +4640,7 @@ def test_install_restores_prior_port_when_no_template_given(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4906,7 +4648,7 @@ def test_install_restores_prior_port_when_template_omits_port(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4916,7 +4658,7 @@ def test_install_restores_prior_port_when_template_omits_port(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     (tmp_path / ".env").write_text("DF_SERVER_PORT=9500\n")
     mock_resolve_template.return_value = {"config": {"docker_network": "templated-net"}, "post_start_actions": []}
@@ -4935,7 +4677,7 @@ def test_install_restores_prior_port_when_template_omits_port(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -4943,7 +4685,7 @@ def test_install_end_to_end_with_real_builtin_suite_template(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -4959,7 +4701,7 @@ def test_install_end_to_end_with_real_builtin_suite_template(
     precedence chain (merge -> resolve -> apply -> post-start dispatch). This drives it unmocked,
     only stubbing the external Docker/HTTP/prompt boundaries."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
 
     install(
@@ -4998,7 +4740,7 @@ def test_install_end_to_end_with_real_builtin_suite_template(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5006,7 +4748,7 @@ def test_install_dispatches_post_start_actions_overriding_directory(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5021,7 +4763,7 @@ def test_install_dispatches_post_start_actions_overriding_directory(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = None
     mock_resolve_admin_creds.return_value = ("resolved", "resolved@example.com", "Resolved12345!")
@@ -5061,7 +4803,7 @@ def test_install_dispatches_post_start_actions_overriding_directory(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5069,7 +4811,7 @@ def test_install_resolves_every_admin_credential_before_creating_any_admin_accou
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5087,7 +4829,7 @@ def test_install_resolves_every_admin_credential_before_creating_any_admin_accou
     service-spec field prompts, nothing here depends on the already-started server, so every
     action's credential prompting must precede every account creation."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = None
     actions = [
@@ -5130,7 +4872,7 @@ def test_install_resolves_every_admin_credential_before_creating_any_admin_accou
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5138,7 +4880,7 @@ def test_install_injects_cli_admin_flags_into_create_admin_action(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5154,7 +4896,7 @@ def test_install_injects_cli_admin_flags_into_create_admin_action(
     """--admin-name/--admin-email/--admin-password must land in the dispatched action's kwargs,
     not just satisfy the --non-interactive validation check."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = None
     actions = [
@@ -5191,7 +4933,7 @@ def test_install_injects_cli_admin_flags_into_create_admin_action(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5199,7 +4941,7 @@ def test_install_does_not_inject_admin_flags_into_non_create_admin_actions(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5213,7 +4955,7 @@ def test_install_does_not_inject_admin_flags_into_non_create_admin_actions(
 ):
     """A non-'server.create_admin' post-start action's kwargs must be untouched by admin flags."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_env_get.return_value = None
     actions = [{"function": "server.other_action", "kwargs": {"directory": tmp_path}}]
@@ -5241,7 +4983,7 @@ def test_install_does_not_inject_admin_flags_into_non_create_admin_actions(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5249,7 +4991,7 @@ def test_install_start_server_docker_network_error_raises_install_error(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5261,7 +5003,7 @@ def test_install_start_server_docker_network_error_raises_install_error(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     actions = [
         {
@@ -5288,7 +5030,7 @@ def test_install_start_server_docker_network_error_raises_install_error(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5296,7 +5038,7 @@ def test_install_start_server_typer_exit_raises_install_error(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5308,7 +5050,7 @@ def test_install_start_server_typer_exit_raises_install_error(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     actions = [
         {
@@ -5337,7 +5079,7 @@ def test_install_start_server_typer_exit_raises_install_error(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5345,7 +5087,7 @@ def test_install_post_start_action_failure_raises_install_error(
     mock_echo,
     mock_assert_docker,
     mock_ensure_network,
-    mock_configure_mongo,
+    mock_configure_postgres,
     mock_configure_infra,
     mock_configure_vector_db,
     mock_configure_otel,
@@ -5359,7 +5101,7 @@ def test_install_post_start_action_failure_raises_install_error(
     tmp_path,
 ):
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_admin_creds.return_value = ("resolved", "resolved@example.com", "Resolved12345!")
     actions = [
@@ -5391,7 +5133,7 @@ def test_install_post_start_action_failure_raises_install_error(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5399,7 +5141,7 @@ def test_install_post_start_action_build_phase_failure_raises_install_error(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5415,7 +5157,7 @@ def test_install_post_start_action_build_phase_failure_raises_install_error(
     """A build phase failing has its own message: nothing has been applied yet, so reporting a
     count of completed actions (as the apply pass does) would be misleading."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     actions = [
         {
@@ -5448,7 +5190,7 @@ def test_install_post_start_action_build_phase_failure_raises_install_error(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5456,7 +5198,7 @@ def test_install_post_start_action_build_phase_failure_outside_translated_set_st
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5470,7 +5212,7 @@ def test_install_post_start_action_build_phase_failure_outside_translated_set_st
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     actions = [
         {
@@ -5503,7 +5245,7 @@ def test_install_post_start_action_build_phase_failure_outside_translated_set_st
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5511,7 +5253,7 @@ def test_install_post_start_action_failure_outside_translated_set_still_raises_i
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5525,7 +5267,7 @@ def test_install_post_start_action_failure_outside_translated_set_still_raises_i
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_admin_creds.return_value = ("resolved", "resolved@example.com", "Resolved12345!")
     actions = [
@@ -5557,7 +5299,7 @@ def test_install_post_start_action_failure_outside_translated_set_still_raises_i
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5565,7 +5307,7 @@ def test_install_stops_dispatching_post_start_actions_after_first_failure(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5579,7 +5321,7 @@ def test_install_stops_dispatching_post_start_actions_after_first_failure(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_resolve_admin_creds.return_value = ("resolved", "resolved@example.com", "Resolved12345!")
     actions = [
@@ -5618,7 +5360,7 @@ def test_install_stops_dispatching_post_start_actions_after_first_failure(
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ENSURE_NETWORK
 @MOCK_ASSERT_DOCKER
 @MOCK_ECHO
@@ -5626,7 +5368,7 @@ def test_install_runs_no_apply_phase_when_a_later_actions_ask_phase_fails(
     mock_echo: Mock,
     mock_assert_docker: Mock,
     mock_ensure_network: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5646,7 +5388,7 @@ def test_install_runs_no_apply_phase_when_a_later_actions_ask_phase_fails(
     to the user yet. A regression back to interleaved per-action ask-then-apply would let the
     first action's apply phase slip through here."""
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     actions = [
         {
@@ -5772,11 +5514,11 @@ def test_install_cli_rejects_an_invalid_nightshift_mode(tmp_path):
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ECHO
 def test_resolve_forces_nightshift_mode_only_when_explicitly_provided(
     mock_echo: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5786,7 +5528,7 @@ def test_resolve_forces_nightshift_mode_only_when_explicitly_provided(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_nightshift.return_value = NightshiftConfig(envs={}, docker_compose={})
     context = InstallContext(
@@ -5927,11 +5669,11 @@ def test_install_command_forwards_skip_version_check(mock_install_util, mock_set
 @MOCK_CONFIGURE_OTEL
 @MOCK_CONFIGURE_VECTOR_DB
 @MOCK_CONFIGURE_INFRA
-@MOCK_CONFIGURE_MONGO
+@MOCK_CONFIGURE_POSTGRES
 @MOCK_ECHO
 def test_resolve_passes_vector_db_embedding_to_knowledge_graph(
     mock_echo: Mock,
-    mock_configure_mongo: Mock,
+    mock_configure_postgres: Mock,
     mock_configure_infra: Mock,
     mock_configure_vector_db: Mock,
     mock_configure_otel: Mock,
@@ -5943,7 +5685,7 @@ def test_resolve_passes_vector_db_embedding_to_knowledge_graph(
     tmp_path: Path,
 ) -> None:
     configure_install_mocks(
-        mock_echo, mock_configure_mongo, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
     )
     mock_configure_vector_db.return_value = (False, vectordb_envs)
     mock_configure_nightshift.return_value = NightshiftConfig(envs={}, docker_compose={})
@@ -5965,3 +5707,204 @@ def test_resolve_passes_vector_db_embedding_to_knowledge_graph(
 
     assert mock_configure_falkordb.call_count == 1
     assert mock_configure_falkordb.call_args.args[4:6] == (expected_model, expected_size)
+
+
+POSTGRES_ENVS = {
+    "DF_POSTGRES_URL": DF_POSTGRES_URL,
+    "DF_POSTGRES_USER": "pg-user",
+    "DF_POSTGRES_PASSWORD": "pg-password",
+    "DF_POSTGRES_DB": DF_POSTGRES_DB,
+    "DF_POSTGRES_PORT": "5432",
+}
+
+
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_database_new_install_defaults_to_local_postgres(
+    mock_echo: Mock, mock_configure_postgres: Mock, tmp_path: Path
+) -> None:
+    mock_echo.confirm.side_effect = lambda *args, **kwargs: kwargs["default"]
+    mock_configure_postgres.return_value = POSTGRES_ENVS
+
+    database = resolve_database(tmp_path, DatabaseOptions(), {})
+
+    assert database.envs == {"DF_DB_BACKEND": "postgres", **POSTGRES_ENVS}
+    assert database.local is True
+    assert mock_configure_postgres.call_args.args[1] is False
+    assert mock_echo.choice.call_count == 0
+
+
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_database_postgres_database_name_alone_keeps_local_postgres(
+    mock_echo: Mock, mock_configure_postgres: Mock, tmp_path: Path
+) -> None:
+    mock_echo.confirm.return_value = True
+    mock_configure_postgres.return_value = {**POSTGRES_ENVS, "DF_POSTGRES_DB": "other"}
+
+    database = resolve_database(tmp_path, DatabaseOptions(postgres_database_name="other"), {})
+
+    assert database.envs["DF_DB_BACKEND"] == "postgres"
+    assert database.local is True
+    assert mock_configure_postgres.call_args.args[1] is False
+    assert mock_configure_postgres.call_args.args[5] == "other"
+    assert mock_echo.choice.call_count == 0
+
+
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_database_external_postgres_adds_no_local_service(
+    mock_echo: Mock, mock_configure_postgres: Mock, tmp_path: Path
+) -> None:
+    mock_configure_postgres.return_value = {**POSTGRES_ENVS, "DF_POSTGRES_URL": "db.example:5432"}
+
+    database = resolve_database(
+        tmp_path,
+        DatabaseOptions(postgres_url="db.example:5432", postgres_username="u", postgres_password="p"),
+        {},
+    )
+
+    assert database.envs["DF_DB_BACKEND"] == "postgres"
+    assert database.local is False
+    assert mock_configure_postgres.call_args.args[1] is True
+    assert mock_echo.choice.call_count == 0
+    assert mock_echo.confirm.call_count == 0
+
+
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_database_reinstall_keeps_postgres_credentials(
+    mock_echo: Mock, mock_configure_postgres: Mock, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("DF_DB_BACKEND=postgres\n")
+    mock_echo.confirm.return_value = True
+    mock_configure_postgres.return_value = POSTGRES_ENVS
+    original_env: dict[str, Any] = {
+        "df_db_backend": "postgres",
+        "df_postgres_user": "pg-user",
+        "df_postgres_password": "pg-password",
+    }
+
+    database = resolve_database(tmp_path, DatabaseOptions(), original_env)
+
+    assert database.envs["DF_DB_BACKEND"] == "postgres"
+    assert mock_configure_postgres.call_args.args[6] == original_env
+
+
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_database_keeps_external_postgres_of_reinstall_as_default(
+    mock_echo: Mock, mock_configure_postgres: Mock, tmp_path: Path
+) -> None:
+    mock_echo.confirm.side_effect = lambda *args, **kwargs: kwargs["default"]
+    mock_configure_postgres.return_value = POSTGRES_ENVS
+
+    database = resolve_database(tmp_path, DatabaseOptions(), {"df_postgres_url": "db.example:5432"})
+
+    assert database.local is False
+    assert mock_configure_postgres.call_args.args[1] is True
+
+
+def test_refuse_mongo_reinstall_allows_new_install(tmp_path: Path) -> None:
+    refuse_mongo_reinstall(tmp_path)
+
+
+def test_refuse_mongo_reinstall_allows_install_without_any_database_settings(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("DF_LOG_LEVEL=INFO\n")
+
+    refuse_mongo_reinstall(tmp_path)
+
+
+def test_refuse_mongo_reinstall_allows_postgres_install(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("DF_DB_BACKEND=postgres\n")
+
+    refuse_mongo_reinstall(tmp_path)
+
+
+@pytest.mark.parametrize("env", ["DF_MONGO_USER=app-user\n", "DF_DB_BACKEND=mongo\n"])
+def test_refuse_mongo_reinstall_refuses_install_on_mongo(env: str, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(env)
+
+    with pytest.raises(
+        InstallError, match=r"data is in MongoDB.*`deepfellow server database migrate` \(optional.*from 0\.43"
+    ):
+        refuse_mongo_reinstall(tmp_path)
+
+
+@MOCK_ENSURE_DIRECTORY
+@MOCK_ASSERT_DOCKER
+@MOCK_ECHO
+def test_install_refuses_mongo_reinstall_before_changing_anything(
+    mock_echo: Mock, mock_assert_docker: Mock, mock_ensure_directory: Mock, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("DF_MONGO_USER=app-user\n")
+    kwargs = install_kwargs(tmp_path)
+
+    with pytest.raises(InstallError, match="data is in MongoDB"):
+        install(**kwargs)
+
+    assert mock_assert_docker.call_count == 0
+    assert mock_ensure_directory.call_count == 0
+    assert env_file.read_text() == "DF_MONGO_USER=app-user\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [".env"]
+
+
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.add_network_to_service")
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_postgres_install_has_no_mongo_at_all(
+    mock_echo: Mock,
+    mock_save_env: Mock,
+    mock_ensure_network: Mock,
+    mock_add_network: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    install_config: InstallConfig,
+) -> None:
+    install_config.database = DatabaseConfig(envs={"DF_DB_BACKEND": "postgres", **POSTGRES_ENVS}, local=True)
+
+    apply(install_config)
+
+    compose_dict = mock_save_compose.call_args[0][0]
+    services = compose_dict["services"]
+    assert "mongo" not in services
+    assert "mongo" not in compose_dict["volumes"]
+    assert "postgres" in compose_dict["volumes"]
+    assert services["postgres"]["ports"] == ["${DF_INTERNAL_BIND_ADDRESS-127.0.0.1}:${DF_POSTGRES_PORT}:5432"]
+    for name in ("server", "nightshift"):
+        assert services[name]["depends_on"]["postgres"] == {"condition": "service_healthy"}
+        assert "mongo" not in services[name]["depends_on"]
+        assert "DF_DB_BACKEND=${DF_DB_BACKEND}" in services[name]["environment"]
+        assert not [env for env in services[name]["environment"] if env.startswith("DF_MONGO_")]
+    assert not (install_config.directory / "init-mongo.sh").exists()
+    env_values = mock_save_env.call_args_list[0].args[1]
+    assert env_values["DF_DB_BACKEND"] == "postgres"
+    assert mock_save_env.call_args_list[0].kwargs["remove"] == MONGO_ENV_KEYS
+
+
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.add_network_to_service")
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_external_postgres_adds_no_database_service(
+    mock_echo: Mock,
+    mock_save_env: Mock,
+    mock_ensure_network: Mock,
+    mock_add_network: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    install_config: InstallConfig,
+) -> None:
+    install_config.database = DatabaseConfig(envs={"DF_DB_BACKEND": "postgres", **POSTGRES_ENVS}, local=False)
+
+    apply(install_config)
+
+    services = mock_save_compose.call_args[0][0]["services"]
+    assert "postgres" not in services
+    assert "mongo" not in services

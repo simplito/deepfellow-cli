@@ -36,17 +36,25 @@ ENV_METADATA: dict[str, EnvMetadata] = {
         description="Password used for metrics/authenticated monitoring access.",
         sensitive=True,
     ),
+    "DF_DB_BACKEND": EnvMetadata(
+        description="Database backend of the server: `mongo` or `postgres`. See `deepfellow server database`."
+    ),
     "DF_MONGO_URL": EnvMetadata(description="MongoDB connection host and port."),
     "DF_MONGO_PORT": EnvMetadata(description="Host port the local MongoDB instance is published on."),
     "DF_INTERNAL_BIND_ADDRESS": EnvMetadata(
         description=(
-            "Host address the local MongoDB and `--dev` ports are published on. Unset: 127.0.0.1; "
+            "Host address the local database and `--dev` ports are published on. Unset: 127.0.0.1; "
             "empty: all interfaces. IPv6 must be in brackets, e.g. [::1]."
         )
     ),
     "DF_MONGO_USER": EnvMetadata(description="MongoDB username."),
     "DF_MONGO_PASSWORD": EnvMetadata(description="MongoDB password.", sensitive=True),
     "DF_MONGO_DB": EnvMetadata(description="MongoDB database name used by the server."),
+    "DF_POSTGRES_URL": EnvMetadata(description="PostgreSQL connection host and port."),
+    "DF_POSTGRES_PORT": EnvMetadata(description="Host port the local PostgreSQL instance is published on."),
+    "DF_POSTGRES_USER": EnvMetadata(description="PostgreSQL username."),
+    "DF_POSTGRES_PASSWORD": EnvMetadata(description="PostgreSQL password.", sensitive=True),
+    "DF_POSTGRES_DB": EnvMetadata(description="PostgreSQL database name used by the server."),
     "DF_LOG_LEVEL": EnvMetadata(description="Log level of the DeepFellow Server (e.g. INFO, DEBUG)."),
     "DF_PLUGINS_SETUP": EnvMetadata(
         description="JSON object with plugin configuration (e.g. df_anonymize_models, df_abuse_model).",

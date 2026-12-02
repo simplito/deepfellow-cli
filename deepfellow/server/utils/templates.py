@@ -69,6 +69,8 @@ CONFIG_KEY_TYPES: dict[str, type] = {
     "vectordb_database_name": str,
     "embedding_model": str,
     "embedding_size": str,
+    "postgres_url": str,
+    "postgres_database_name": str,
 }
 # vectordb_type is a valid config key too, but it's coerced to a VectorDBTypeChoice enum by
 # _coerce_vectordb_type below (with its own error message), not by the generic coerce_config_types.

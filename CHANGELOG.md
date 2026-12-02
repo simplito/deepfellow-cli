@@ -8,12 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `server database migrate` moves DeepFellow Server from MongoDB to PostgreSQL (snapshot, dry run, cutover)
+- `server database rollback` switches a migrated install back to its MongoDB
+- `--wipe-postgres` on `server database migrate`, to migrate again after a rollback without being asked
+- `--postgres-*` options on `server install`, for a local or external PostgreSQL
+- `--postgres-port/-username/-password` options on `suite install`
 - `ti` command group installs and manages DeepFellow Threat Intelligence (v0.1.0); `deepfellow prune` and `cli uninstall --prune` remove it too
 - `server install` gives the server the OTLP/HTTP url of the OTel collector, so it can forward telemetry of other applications (e.g. DeepFellow Workspace). The local collector is set automatically; for an external one pass `--otel-collector-http-url` or answer the prompt
 - The local OTel collector tags forwarded telemetry with the project that sent it (`df.project.id`)
 
 ### Changed
 
+- **Breaking:** `server install` and `suite install` install new DeepFellow Servers on PostgreSQL; existing MongoDB installs keep working
+- Reinstalling over an install still on MongoDB stops and points to `server database migrate`, optional until `server update` moves the data in 0.43
+- `server update` on a MongoDB install says MongoDB is deprecated, points to the migration and offers to run it
 - `RELEASE.md`: the tag goes on the release merge commit by its SHA, the release MR has one commit, and the release stops when `main` moves before the merge
 - The local OTel collector no longer overwrites `environment` and `service.version` with hardcoded values
 - Existing installations keep their collector configuration until `server install` is run again
@@ -23,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `suite install` gives Workspace the Server URL without `/v1`, so creating a Knowledge Base no longer fails with 405
 - `workspace install --df-server-url` help and `workspace env info` describe the URL without `/v1`
 - Reinstalling the server offers the stored FalkorDB host, port and password as defaults and keeps the stored username
+
+### Removed
+
+- The `--mongodb-*` options of `server install` and `suite install`
 
 ## [0.41.0] - 2026-11-25
 

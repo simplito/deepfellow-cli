@@ -23,6 +23,7 @@ from deepfellow.common.config import (
 )
 from deepfellow.common.defaults import (
     CA_TRUST_CONTAINER_DIR,
+    DB_BACKEND_POSTGRES,
     DEFAULT_NIGHTSHIFT_MODE,
     DEFAULT_VECTOR_DATABASE,
     DEFAULT_VECTOR_DATABASE_TYPE,
@@ -30,9 +31,9 @@ from deepfellow.common.defaults import (
     DF_INFRA_DIRECTORY,
     DF_INFRA_DOCKER_NETWORK,
     DF_INFRA_URL,
-    DF_MONGO_DB,
-    DF_MONGO_PORT,
-    DF_MONGO_URL,
+    DF_POSTGRES_DB,
+    DF_POSTGRES_PORT,
+    DF_POSTGRES_URL,
     DF_RABBITMQ_URL,
     DF_SERVER_BIND_ADDRESS,
     DF_SERVER_DIRECTORY,
@@ -41,18 +42,19 @@ from deepfellow.common.defaults import (
     DF_SERVER_STORAGE_DIRECTORY,
     DOCKER_COMPOSE_CONFIG_FILENAME,
     DOCKER_COMPOSE_MILVUS,
-    DOCKER_COMPOSE_MONGO_DB,
     DOCKER_COMPOSE_NIGHTSHIFT,
+    DOCKER_COMPOSE_POSTGRES,
     DOCKER_COMPOSE_QDRANT,
     DOCKER_COMPOSE_SERVER,
     DOCKER_COMPOSE_SERVER_BASE_ENVS,
     DOCKER_COMPOSE_SERVER_FALKORDB_ENVS,
+    DOCKER_COMPOSE_SERVER_POSTGRES_ENVS,
     DOCKER_COMPOSE_SERVER_RABBITMQ_ENVS,
     DOCKER_COMPOSE_SERVER_VECTOR_DB_ENVS,
     DOCKER_COMPOSE_SERVER_VECTOR_DB_MILVUS_ENVS,
     INTERNAL_BIND_ADDRESS,
     MILVUS_DATABASE,
-    MONGO_DB_INIT_SH,
+    MONGO_ENV_KEYS,
     SEAWEEDFS_S3_CONFIG,
     VectorDBTypeChoice,
 )
@@ -83,14 +85,15 @@ from deepfellow.common.system import run
 from deepfellow.common.templates import InstallTemplate, PostStartAction
 from deepfellow.common.validation import validate_bind_address
 from deepfellow.server.utils.configure import (
+    DatabaseConfig,
     FalkorDBConfig,
     NightshiftConfig,
     OtelConfig,
     configure_falkordb,
     configure_infra,
-    configure_mongo,
     configure_nightshift,
     configure_otel,
+    configure_postgres,
     configure_vector_db,
 )
 from deepfellow.server.utils.docker import start_server
@@ -104,7 +107,6 @@ from deepfellow.server.utils.minio_migration import (
     migrate_minio_data_to_seaweedfs,
     should_keep_existing_minio,
 )
-from deepfellow.server.utils.mongo_migration import is_legacy_mongo_install, migrate_mongo_to_app_user
 from deepfellow.server.utils.storage import config_json_exists
 from deepfellow.server.utils.systemd import reconcile_nightshift_schedule
 from deepfellow.server.utils.templates import dispatch_post_start_action, resolve_template
@@ -133,6 +135,8 @@ _MERGEABLE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("embedding_model", ("df_vector_database", "embedding", "model")),
     ("embedding_size", ("df_vector_database", "embedding", "size")),
     ("vectordb_type", ("df_vector_database", "provider", "type")),
+    ("postgres_url", ("df_postgres_url",)),
+    ("postgres_database_name", ("df_postgres_db",)),
 )
 
 
@@ -253,6 +257,8 @@ def inspect(
         resolved_template = resolve_template(template)
         _validate_non_interactive_post_start_actions(resolved_template, admin_name, admin_email, admin_password)
 
+    # Before anything is asked or created: a reinstall can't leave the install's MongoDB data behind.
+    refuse_mongo_reinstall(directory)
     assert_docker()
     # Before anything is asked or created, so a refused image leaves nothing behind.
     resolved_image = checked_image or resolve_install_image(
@@ -461,8 +467,7 @@ class InstallConfig:
     plugins_setup: str
     metrics_username: str
     metrics_password: str
-    mongo_env: dict[str, str]
-    custom_mongo_db_server: bool
+    database: DatabaseConfig
     infra_env: dict[str, Any]
     vectordb_envs: dict[str, str]
     is_vectordb_active: bool
@@ -519,43 +524,79 @@ def _resolve_legacy_minio_decision(
         return legacy_minio_service, keep_legacy_minio, legacy_minio_keep_confirmed
 
 
-_MONGO_ACCOUNT_ENV_KEYS = (
-    "df_mongo_user",
-    "df_mongo_password",
-    "df_mongo_initdb_root_username",
-    "df_mongo_initdb_root_password",
-)
+@dataclass
+class DatabaseOptions:
+    """The `server install` PostgreSQL options, as given on the command line (defaults when not given)."""
+
+    postgres_url: str = DF_POSTGRES_URL
+    postgres_port: int = DF_POSTGRES_PORT
+    postgres_database_name: str = DF_POSTGRES_DB
+    postgres_username: str = ""
+    postgres_password: str = ""
+
+    @property
+    def external_postgres_given(self) -> bool:
+        """Whether the options point at an external PostgreSQL rather than a local one.
+
+        Only the URL does: a local PostgreSQL takes another database name just as well.
+        """
+        return self.postgres_url != DF_POSTGRES_URL
 
 
-def _migrate_legacy_mongo(directory: Path, original_env_content: EnvDict) -> EnvDict:
-    """Switch an install from before the least-privilege MongoDB account to one, as `server update` does.
+def refuse_mongo_reinstall(directory: Path) -> None:
+    """Refuse to reinstall over an install whose data is still in MongoDB. Changes nothing.
 
-    Such an install keeps MongoDB's root account in `DF_MONGO_USER`/`DF_MONGO_PASSWORD` and has no
-    `DF_MONGO_INITDB_ROOT_*`, which `configure_mongo()` would otherwise take for a lost `.env` and
-    offer to remove the `mongo` volume holding the server's data.
+    New installs are on PostgreSQL; a reinstall would leave that data behind. An install without
+    `DF_DB_BACKEND` but with `DF_MONGO_*` settings is from before PostgreSQL, so on MongoDB. Such an
+    install keeps working on MongoDB; moving it is optional until `server update` does it (0.43).
+
+    Raises:
+        InstallError: If `directory` holds an install that isn't on PostgreSQL.
+    """
+    env = read_env_file_to_dict(directory / ".env")
+    backend = env.get("df_db_backend")
+    if backend == DB_BACKEND_POSTGRES or (not backend and not any(key.startswith("df_mongo_") for key in env)):
+        return
+    raise InstallError(
+        f"This install's data is in MongoDB ({directory.as_posix()}); reinstalling would leave it behind. "
+        "It keeps working on MongoDB: update it with `deepfellow server update`. To move the data to PostgreSQL "
+        "now, run `deepfellow server database migrate` (optional in this version; from 0.43 "
+        "`deepfellow server update` moves it)."
+    )
+
+
+def resolve_database(directory: Path, options: DatabaseOptions, original_env_content: EnvDict) -> DatabaseConfig:
+    """Configure the install's PostgreSQL, a local one or an external one.
 
     Args:
         directory: The server install directory.
-        original_env_content: The prior install's `.env`/config.json content, as read by `inspect()`.
+        options: The PostgreSQL options given to `server install`.
+        original_env_content: The prior install's `.env`/config.json content.
 
     Returns:
-        `original_env_content` with the MongoDB accounts as the switch left them in `.env`, or unchanged
-        for an install that isn't from before the switch.
-
-    Raises:
-        InstallError: If the switch fails - nothing is written by the install then, the data stays.
+        The PostgreSQL envs (with `DF_DB_BACKEND=postgres`) and whether it runs as a local service.
     """
-    if not is_legacy_mongo_install(directory):
-        return original_env_content
-    if not migrate_mongo_to_app_user(directory):
-        raise InstallError(
-            "Installation aborted: MongoDB still uses its root account for DeepFellow Server and couldn't be "
-            "switched to a least-privilege one. Fix the problem and run `deepfellow server update`, then try again."
+    echo.info("DeepFellow Server uses PostgreSQL.")
+    if options.external_postgres_given:
+        custom = True
+    else:
+        previous_url = original_env_content.get("df_postgres_url")
+        custom = not echo.confirm(
+            "Install a local PostgreSQL for DeepFellow Server?",
+            default=previous_url in (None, DF_POSTGRES_URL),
+            ignore_yes=True,
         )
-    # Taken from .env directly, not merged through config.json like in inspect() - config.json wins
-    # there and could bring back the root account the server used before the switch.
-    migrated = read_env_file_to_dict(directory / ".env")
-    return {**original_env_content, **{key: migrated[key] for key in _MONGO_ACCOUNT_ENV_KEYS}}
+    postgres_env = configure_postgres(
+        directory,
+        custom,
+        options.postgres_username,
+        options.postgres_password,
+        options.postgres_url,
+        options.postgres_database_name,
+        original_env_content,
+        options.postgres_port,
+    )
+    return DatabaseConfig(envs={"DF_DB_BACKEND": DB_BACKEND_POSTGRES, **postgres_env}, local=not custom)
 
 
 def resolve(
@@ -568,11 +609,6 @@ def resolve(
     infra_url: str,
     infra_api_key: str | None,
     docker_network: str,
-    mongodb_url: str,
-    mongodb_port: int,
-    mongodb_database_name: str,
-    mongodb_username: str,
-    mongodb_password: str,
     vectordb_active: bool,
     vectordb_type: VectorDBTypeChoice,
     vectordb_url: str,
@@ -596,6 +632,11 @@ def resolve(
     dev: bool,
     bind_address: str | None = None,
     explicitly_provided: Collection[str] = frozenset(),
+    postgres_url: str = DF_POSTGRES_URL,
+    postgres_port: int = DF_POSTGRES_PORT,
+    postgres_database_name: str = DF_POSTGRES_DB,
+    postgres_username: str = "",
+    postgres_password: str = "",
 ) -> InstallConfig:
     """Prompt the user for / apply CLI overrides to the remaining install values.
 
@@ -622,11 +663,6 @@ def resolve(
             `DF_INFRA__API_KEY`, so the local fallback never overwrites an already-configured
             server's infra connection.
         docker_network: Requested docker network name.
-        mongodb_url: Requested MongoDB connection URL.
-        mongodb_port: Host port to publish a locally managed MongoDB on.
-        mongodb_database_name: Requested MongoDB database name.
-        mongodb_username: Requested MongoDB username.
-        mongodb_password: Requested MongoDB password.
         vectordb_active: Whether a vector database should be configured.
         vectordb_type: Requested vector database type.
         vectordb_url: Requested vector database connection URL.
@@ -658,6 +694,11 @@ def resolve(
             line or via envvar for this invocation - see `_merge_template_config()`. Defaults to
             empty for callers outside a Typer invocation (e.g. tests), which means every field is
             treated as not explicit.
+        postgres_url: Requested PostgreSQL `host:port`; anything but the default means an external one.
+        postgres_port: Host port to publish a locally managed PostgreSQL on.
+        postgres_database_name: Requested PostgreSQL database name.
+        postgres_username: Requested PostgreSQL username.
+        postgres_password: Requested PostgreSQL password.
 
     Returns:
         InstallConfig: The fully-resolved installation configuration.
@@ -683,6 +724,8 @@ def resolve(
             "embedding_model": embedding_model,
             "embedding_size": embedding_size,
             "vectordb_type": vectordb_type,
+            "postgres_url": postgres_url,
+            "postgres_database_name": postgres_database_name,
         },
         explicitly_provided,
     )
@@ -700,6 +743,9 @@ def resolve(
     embedding_model = merged["embedding_model"]
     embedding_size = merged["embedding_size"]
     vectordb_type = merged["vectordb_type"]
+    # A prior install's value restored here only repeats what resolve_database() keeps anyway.
+    postgres_url = merged["postgres_url"]
+    postgres_database_name = merged["postgres_database_name"]
     # A prior-value restoration lands here as the raw .env/config.json string (see
     # _merge_template_config()'s Returns); a template-supplied or CLI-default value is already a
     # VectorDBTypeChoice, so this is a no-op in every other case.
@@ -763,7 +809,7 @@ def resolve(
     # - so the keep-or-migrate decision is asked here and only acted on by apply(). Checked
     # immediately after the vector DB decision above - the earliest point at which it's even known
     # whether a legacy MinIO container is relevant - and before every other, unrelated install
-    # prompt (docker network, MongoDB, metrics, OpenTelemetry, FalkorDB), so a user who needs to
+    # prompt (docker network, PostgreSQL, metrics, OpenTelemetry, FalkorDB), so a user who needs to
     # stop the container first isn't made to answer those first.
     legacy_minio_service, keep_legacy_minio, legacy_minio_keep_confirmed = _resolve_legacy_minio_decision(
         directory, is_vectordb_active, vectordb_type_str, is_custom_vector_db_server
@@ -778,28 +824,16 @@ def resolve(
         force_provided="docker_network" in already_resolved,
     )
 
-    echo.info("DeepFellow Server requires a MongoDB to be installed.")
-    if mongodb_url != DF_MONGO_URL or mongodb_database_name != DF_MONGO_DB:
-        custom_mongo_db_server = True
-    else:
-        custom_mongo_db_server = not echo.confirm(
-            "Install a local MongoDB for DeepFellow Server?", default=True, ignore_yes=True
-        )
-
-    # An install from before the least-privilege MongoDB account has no DF_MONGO_INITDB_ROOT_*, which
-    # configure_mongo() would take for a stale volume to remove - switched first, as `server update` does.
-    if not custom_mongo_db_server:
-        original_env_content = _migrate_legacy_mongo(directory, original_env_content)
-
-    mongo_env = configure_mongo(
+    database = resolve_database(
         directory,
-        custom_mongo_db_server,
-        mongodb_username,
-        mongodb_password,
-        mongodb_url,
-        mongodb_database_name,
+        DatabaseOptions(
+            postgres_url=postgres_url,
+            postgres_port=postgres_port,
+            postgres_database_name=postgres_database_name,
+            postgres_username=postgres_username,
+            postgres_password=postgres_password,
+        ),
         original_env_content,
-        mongodb_port,
     )
 
     original_metrics_username = original_env_content.get("df_metrics_username")
@@ -850,8 +884,7 @@ def resolve(
         plugins_setup=context.plugins_setup,
         metrics_username=metrics_username,
         metrics_password=metrics_password,
-        mongo_env=mongo_env,
-        custom_mongo_db_server=custom_mongo_db_server,
+        database=database,
         infra_env=infra_env,
         vectordb_envs=vectordb_envs,
         is_vectordb_active=is_vectordb_active,
@@ -873,7 +906,7 @@ def resolve(
 # sequence (init_vectordb()/init_db()/init_graph_service()) is the server's, and it consumes from
 # RabbitMQ. Without the dependency it crashes if it comes up first, then self-heals via `restart`.
 # An external service has no entry in the server's `depends_on`, so it gets none here either.
-NIGHTSHIFT_BACKING_SERVICES = ("rabbitmq", "qdrant", "milvus", "mongo", "falkordb")
+NIGHTSHIFT_BACKING_SERVICES = ("rabbitmq", "qdrant", "milvus", "mongo", "postgres", "falkordb")
 
 
 def build_nightshift_service(server_service: dict[str, Any]) -> dict[str, Any]:
@@ -1035,6 +1068,24 @@ def _add_milvus_services(
             seaweedfs_s3_config_path.write_text(SEAWEEDFS_S3_CONFIG)
 
 
+def _add_database(
+    config: InstallConfig,
+    shared_envs: list[str],
+    services: dict[str, Any],
+    volumes: dict[str, None],
+    depends_on: dict[str, Any],
+) -> None:
+    """Add the install's PostgreSQL: its envs and, when local, its service and volume.
+
+    Mutates the arguments in place.
+    """
+    shared_envs.extend(DOCKER_COMPOSE_SERVER_POSTGRES_ENVS)
+    if config.database.local:
+        services.update(deepcopy(DOCKER_COMPOSE_POSTGRES))
+        volumes["postgres"] = None
+        depends_on["postgres"] = {"condition": "service_healthy"}
+
+
 def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa: C901
     """Create the docker network, write the .env/compose files, and pull the image.
 
@@ -1067,13 +1118,15 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
             "DF_METRICS_PASSWORD": config.metrics_password,
             "DF_LOG_LEVEL": config.log_level,
             "DF_PLUGINS_SETUP": config.plugins_setup,
-            **config.mongo_env,
+            **config.database.envs,
             **config.infra_env,
             **config.vectordb_envs,
             **config.otel.envs,
             **config.falkordb.envs,
             **config.nightshift.envs,
         },
+        # PostgreSQL only: no MongoDB variables reach the server.
+        remove=MONGO_ENV_KEYS,
     )
     # Right after `.env`, not at the end: a failed install already left the new URL in `.env`,
     # so a retry could no longer recognise the stored URL as this install's previous one.
@@ -1081,7 +1134,7 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
 
     volumes: dict[str, None] = {}
     services: dict[str, Any] = {}
-    depends_on = {}
+    depends_on: dict[str, Any] = {}
     compose_server = deepcopy(DOCKER_COMPOSE_SERVER)
     # Built once and given to both `server` and `nightshift` - see DOCKER_COMPOSE_SERVER_BASE_ENVS.
     shared_envs = list(DOCKER_COMPOSE_SERVER_BASE_ENVS)
@@ -1102,19 +1155,7 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
 
             echo.info(f"A default {config.vectordb_type.capitalize()} setup is created.")
 
-    if not config.custom_mongo_db_server:
-        services.update(deepcopy(DOCKER_COMPOSE_MONGO_DB))
-        volumes["mongo"] = None
-        depends_on.update({"mongo": {"condition": "service_healthy"}})
-
-        # Written here, not by resolve()'s configure_mongo(), so a self-healing repair (which
-        # reuses a config already resolved earlier, without calling resolve() again) still
-        # recreates this bind-mount source instead of silently leaving Mongo without its
-        # create-user script.
-        init_mongo_path = config.directory / "init-mongo.sh"
-        with _reraise_os_error("write", init_mongo_path):
-            init_mongo_path.write_text(MONGO_DB_INIT_SH)
-            init_mongo_path.chmod(0o755)
+    _add_database(config, shared_envs, services, volumes, depends_on)
 
     for api_endpoint_key in config.infra_env:
         shared_envs.append(api_endpoint_key + "=${" + api_endpoint_key + "}")
@@ -1124,8 +1165,8 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
         depends_on["otel-collector"] = {"condition": "service_started"}
 
     if config.otel.collector_config is not None:
-        # Same rationale as init-mongo.sh above: written here so a self-healing repair recreates
-        # this bind-mount source too, instead of relying on resolve() having been called again.
+        # Written here, not by resolve(), so a self-healing repair (which reuses a config already
+        # resolved earlier) recreates this bind-mount source too.
         otel_config_file = config.directory / "otel-collector-config.yaml"
         save_compose_file(
             config.otel.collector_config,
@@ -1375,11 +1416,11 @@ def install(
     infra_url: str = DF_INFRA_URL,
     infra_api_key: str | None = None,
     docker_network: str = DF_INFRA_DOCKER_NETWORK,
-    mongodb_url: str = DF_MONGO_URL,
-    mongodb_port: int = DF_MONGO_PORT,
-    mongodb_database_name: str = DF_MONGO_DB,
-    mongodb_username: str = "",
-    mongodb_password: str = "",
+    postgres_url: str = DF_POSTGRES_URL,
+    postgres_port: int = DF_POSTGRES_PORT,
+    postgres_database_name: str = DF_POSTGRES_DB,
+    postgres_username: str = "",
+    postgres_password: str = "",
     vectordb_active: bool = bool(DEFAULT_VECTOR_DATABASE["provider"]["active"]),
     vectordb_type: VectorDBTypeChoice = VectorDBTypeChoice(DEFAULT_VECTOR_DATABASE_TYPE),
     vectordb_url: str = DEFAULT_VECTOR_DATABASE["provider"]["url"],
@@ -1441,11 +1482,6 @@ def install(
         infra_url=infra_url,
         infra_api_key=infra_api_key,
         docker_network=docker_network,
-        mongodb_url=mongodb_url,
-        mongodb_port=mongodb_port,
-        mongodb_database_name=mongodb_database_name,
-        mongodb_username=mongodb_username,
-        mongodb_password=mongodb_password,
         vectordb_active=vectordb_active,
         vectordb_type=vectordb_type,
         vectordb_url=vectordb_url,
@@ -1469,6 +1505,11 @@ def install(
         dev=dev,
         bind_address=bind_address,
         explicitly_provided=explicitly_provided,
+        postgres_url=postgres_url,
+        postgres_port=postgres_port,
+        postgres_database_name=postgres_database_name,
+        postgres_username=postgres_username,
+        postgres_password=postgres_password,
     )
 
     post_start_actions = context.resolved_template["post_start_actions"] if context.resolved_template else []

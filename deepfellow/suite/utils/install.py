@@ -24,9 +24,7 @@ from deepfellow.common.defaults import (
     DF_INFRA_PORT,
     DF_INFRA_STORAGE_DIR,
     DF_INFRA_URL,
-    DF_MONGO_DB,
-    DF_MONGO_PORT,
-    DF_MONGO_URL,
+    DF_POSTGRES_PORT,
     DF_RABBITMQ_URL,
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
@@ -64,11 +62,12 @@ from deepfellow.infra.utils.templates import resolve_template as infra_resolve_t
 from deepfellow.server.organization.utils import Organization
 from deepfellow.server.project.api_key.utils import ApiKey
 from deepfellow.server.project.utils import Project, update_project
-from deepfellow.server.utils.configure import FalkorDBConfig, NightshiftConfig, OtelConfig
+from deepfellow.server.utils.configure import DatabaseConfig, FalkorDBConfig, NightshiftConfig, OtelConfig
 from deepfellow.server.utils.docker import start_server
 from deepfellow.server.utils.install import InstallConfig as ServerInstallConfig
 from deepfellow.server.utils.install import apply as server_apply
 from deepfellow.server.utils.install import inspect as server_inspect
+from deepfellow.server.utils.install import refuse_mongo_reinstall
 from deepfellow.server.utils.install import resolve as server_resolve
 from deepfellow.server.utils.login import get_token_from_login
 from deepfellow.server.utils.options import set_default_server_directory
@@ -306,9 +305,9 @@ _SERVER_CONFIG_FIELDS = frozenset(
         "server_local_image",
         "server_directory",
         "docker_network",
-        "mongodb_port",
-        "mongodb_username",
-        "mongodb_password",
+        "postgres_port",
+        "postgres_username",
+        "postgres_password",
         "falkordb_active",
         "falkordb_url",
         "falkordb_username",
@@ -537,6 +536,7 @@ def _server_config_from_dict(data: dict[str, Any]) -> ServerInstallConfig:
             **{
                 **data,
                 "directory": Path(data["directory"]),
+                "database": DatabaseConfig(**data["database"]),
                 "otel": OtelConfig(**data["otel"]),
                 "falkordb": FalkorDBConfig(**data["falkordb"]),
                 "nightshift": NightshiftConfig(**data["nightshift"]),
@@ -684,9 +684,9 @@ def _server_config(
     local_image: bool,
     directory: Path,
     docker_network: str,
-    mongodb_port: int,
-    mongodb_username: str,
-    mongodb_password: str,
+    postgres_port: int = DF_POSTGRES_PORT,
+    postgres_username: str = "",
+    postgres_password: str = "",
     falkordb_active: bool,
     falkordb_url: str,
     falkordb_username: str,
@@ -707,7 +707,7 @@ def _server_config(
 
     Mirrors `deepfellow.server.utils.install.install()`'s own body for this phase, with the resolved
     `--template` (see `install()`'s own docstring for suite install's built-in-only restriction on
-    it), and forwards the config-level flags (port, image, directory, MongoDB/FalkorDB, ...) `server
+    it), and forwards the config-level flags (port, image, directory, PostgreSQL/FalkorDB, ...) `server
     install` itself accepts. Unlike before this function existed, the infra API key comes straight
     from infra's own already-resolved (not necessarily yet applied) config - not read back out of
     infra's `.env` after infra's apply-phase has run - which is what lets this run before
@@ -739,11 +739,9 @@ def _server_config(
         infra_url=DF_INFRA_URL,
         infra_api_key=infra_config.api_key,
         docker_network=docker_network,
-        mongodb_url=DF_MONGO_URL,
-        mongodb_port=mongodb_port,
-        mongodb_database_name=DF_MONGO_DB,
-        mongodb_username=mongodb_username,
-        mongodb_password=mongodb_password,
+        postgres_port=postgres_port,
+        postgres_username=postgres_username,
+        postgres_password=postgres_password,
         vectordb_active=bool(DEFAULT_VECTOR_DATABASE["provider"]["active"]),
         vectordb_type=VectorDBTypeChoice(DEFAULT_VECTOR_DATABASE_TYPE),
         vectordb_url=DEFAULT_VECTOR_DATABASE["provider"]["url"],
@@ -1322,9 +1320,9 @@ def install(
     skip_version_check: bool = False,
     server_directory: Path = DF_SERVER_DIRECTORY,
     docker_network: str = DF_INFRA_DOCKER_NETWORK,
-    mongodb_port: int = DF_MONGO_PORT,
-    mongodb_username: str = "",
-    mongodb_password: str = "",
+    postgres_port: int = DF_POSTGRES_PORT,
+    postgres_username: str = "",
+    postgres_password: str = "",
     falkordb_active: bool = False,
     falkordb_url: str = DF_FALKORDB_URL,
     falkordb_username: str = "",
@@ -1370,7 +1368,7 @@ def install(
     one step per post-start action the resolved `template` runs on server (the "suite" template
     creates the admin account), server login, workspace creation, grant model access and Workspace install. The three
     configuration steps resolve every infra-, server- and Workspace-side prompt (directory-overwrite decisions,
-    DF_NAME, vector DB, MongoDB, FalkorDB, the Workspace address, ...) before any of the later, purely
+    DF_NAME, vector DB, PostgreSQL, FalkorDB, the Workspace address, ...) before any of the later, purely
     programmatic steps run - so a user answers every question once at the start instead of partway through a
     long-running install.
 
@@ -1420,9 +1418,9 @@ def install(
             isn't compatible.
         server_directory: Target directory for the DeepFellow Server installation.
         docker_network: The Docker network name shared by infra and server.
-        mongodb_port: Host port to publish the locally-managed MongoDB on.
-        mongodb_username: Username for the locally-managed MongoDB's authentication.
-        mongodb_password: Password for the locally-managed MongoDB's authentication.
+        postgres_port: Host port to publish the locally-managed PostgreSQL on.
+        postgres_username: Username for the locally-managed PostgreSQL's authentication.
+        postgres_password: Password for the locally-managed PostgreSQL's authentication.
         falkordb_active: Whether to enable the Knowledge Graph (FalkorDB) instance.
         falkordb_url: The host:port for the FalkorDB instance.
         falkordb_username: Username for FalkorDB authentication.
@@ -1576,6 +1574,8 @@ def install(
             "--infra-image",
         )
     if STEP_SERVER_CONFIG not in install_state.completed_steps:
+        # Server's MongoDB refusal, for the same reason; as in server install, before its image.
+        refuse_mongo_reinstall(server_directory)
         server_checked_image = resolve_install_image(
             "Server",
             DF_SERVER_IMAGE_HUB,
@@ -1648,7 +1648,7 @@ def install(
     # up front. Each is only ever run once: after it succeeds, `on_skip` reconstructs the same
     # resolved config from persisted state on every later run (fresh or --resume) instead of
     # re-resolving (re-prompting) - and, since this is also the only place an explicit --infra-*/
-    # --server-*/--mongodb-*/etc. flag could have taken effect, warns if one was passed anyway (it
+    # --server-*/--postgres-*/etc. flag could have taken effect, warns if one was passed anyway (it
     # was silently ignored). A state file from before these two steps existed (no persisted
     # `infra_config`/`server_config`) simply isn't "previously completed" for them, so they run
     # (and prompt) once more here - a one-time fallback, not a special case to code for.
@@ -1688,9 +1688,9 @@ def install(
             local_image=server_local_image,
             directory=server_directory,
             docker_network=docker_network,
-            mongodb_port=mongodb_port,
-            mongodb_username=mongodb_username,
-            mongodb_password=mongodb_password,
+            postgres_port=postgres_port,
+            postgres_username=postgres_username,
+            postgres_password=postgres_password,
             falkordb_active=falkordb_active,
             falkordb_url=falkordb_url,
             falkordb_username=falkordb_username,

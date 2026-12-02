@@ -5,6 +5,7 @@ import typer
 
 from .config_command import app as config_app
 from .create_admin import app as create_admin_app
+from .database import app as database_app
 from .env_command import app as env_app
 from .info import app as info_app
 from .install import app as install_app
@@ -45,6 +46,7 @@ app.add_typer(ssl_on_app)
 app.add_typer(logs_app)
 app.add_typer(env_app, name="env", help="Manage DeepFellow Server environment variables.")
 app.add_typer(nightshift_app, name="nightshift", help="Manage the Nightshift background worker.")
+app.add_typer(database_app, name="database", help="Move DeepFellow Server between MongoDB and PostgreSQL.")
 app.add_typer(login_app)
 app.add_typer(logout_app)
 app.add_typer(organization_app, name="organization", help="Manage Organizations.")

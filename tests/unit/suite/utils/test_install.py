@@ -19,7 +19,6 @@ from deepfellow.common.defaults import (
     DF_INFRA_IMAGE_HUB,
     DF_INFRA_PORT,
     DF_INFRA_STORAGE_DIR,
-    DF_MONGO_PORT,
     DF_RABBITMQ_URL,
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
@@ -37,7 +36,7 @@ from deepfellow.infra.utils.templates import BUILTIN_TEMPLATES as INFRA_BUILTIN_
 from deepfellow.server.organization.utils import Organization
 from deepfellow.server.project.api_key.utils import ApiKey
 from deepfellow.server.project.utils import Project
-from deepfellow.server.utils.configure import FalkorDBConfig, NightshiftConfig, OtelConfig
+from deepfellow.server.utils.configure import DatabaseConfig, FalkorDBConfig, NightshiftConfig, OtelConfig
 from deepfellow.server.utils.install import InstallConfig as ServerInstallConfig
 from deepfellow.server.utils.templates import BUILTIN_TEMPLATES as SERVER_BUILTIN_TEMPLATES
 from deepfellow.server.utils.workspace import Workspace
@@ -207,8 +206,7 @@ def _make_server_config(**overrides: object) -> ServerInstallConfig:
         "plugins_setup": "{}",
         "metrics_username": "metrics-user",
         "metrics_password": "metrics-pass",
-        "mongo_env": {},
-        "custom_mongo_db_server": False,
+        "database": DatabaseConfig(envs={"DF_DB_BACKEND": "postgres"}, local=True),
         "infra_env": {},
         "vectordb_envs": {},
         "is_vectordb_active": False,
@@ -261,6 +259,13 @@ def mock_resolve_install_image() -> Iterator[Mock]:
         "deepfellow.suite.utils.install.resolve_install_image",
         side_effect=lambda component, hub, *args: f"{hub}:1.2.3",
     ) as mocked:
+        yield mocked
+
+
+@pytest.fixture(autouse=True)
+def mock_refuse_mongo_reinstall() -> Iterator[Mock]:
+    """Stand in for server's MongoDB refusal, so that no test reads the real server install's `.env`."""
+    with mock.patch("deepfellow.suite.utils.install.refuse_mongo_reinstall") as mocked:
         yield mocked
 
 
@@ -2024,6 +2029,16 @@ def test_server_config_to_dict_serializes_directory_as_string() -> None:
     assert data["nightshift"] == {"envs": {}, "docker_compose": {}}
 
 
+def test_server_config_from_dict_refuses_mongo_config_of_an_older_cli() -> None:
+    data = _server_config_to_dict(_make_server_config())
+    del data["database"]
+    data["mongo_env"] = {"DF_MONGO_URL": "mongodb://mongo:27017", "DF_MONGO_DB": "deepfellow"}
+    data["custom_mongo_db_server"] = False
+
+    with pytest.raises(InstallError, match="invalid or corrupted"):
+        _server_config_from_dict(data)
+
+
 def test_server_config_from_dict_raises_install_error_on_missing_keys() -> None:
     with pytest.raises(InstallError, match="invalid or corrupted"):
         _server_config_from_dict({"directory": "/tmp/server"})
@@ -3309,7 +3324,7 @@ def test_install_falkordb_disabled_by_default(
 
 
 @_patch_all_steps
-def test_install_forwards_mongodb_port_and_credentials_to_server_config(
+def test_install_forwards_postgres_port_and_credentials_to_server_config(
     mock_server_config_to_dict: Mock,
     mock_server_config_from_dict: Mock,
     mock_server_config: Mock,
@@ -3343,14 +3358,14 @@ def test_install_forwards_mongodb_port_and_credentials_to_server_config(
         admin_name="Admin",
         admin_email="admin@example.com",
         admin_password="Sup3r$ecret!",
-        mongodb_port=27018,
-        mongodb_username="dfuser",
-        mongodb_password="dfpass",
+        postgres_port=5433,
+        postgres_username="dfuser",
+        postgres_password="dfpass",
     )
 
-    assert mock_server_config.call_args.kwargs["mongodb_port"] == 27018
-    assert mock_server_config.call_args.kwargs["mongodb_username"] == "dfuser"
-    assert mock_server_config.call_args.kwargs["mongodb_password"] == "dfpass"
+    assert mock_server_config.call_args.kwargs["postgres_port"] == 5433
+    assert mock_server_config.call_args.kwargs["postgres_username"] == "dfuser"
+    assert mock_server_config.call_args.kwargs["postgres_password"] == "dfpass"
 
 
 @_patch_all_steps
@@ -3716,13 +3731,13 @@ def test_install_warns_when_server_config_flags_ignored_because_step_skipped(
         admin_email="admin@example.com",
         admin_password="Sup3r$ecret!",
         resume=True,
-        mongodb_port=27018,
-        explicitly_provided={"mongodb_port"},
+        postgres_port=5433,
+        explicitly_provided={"postgres_port"},
     )
 
     assert mock_server_install_apply.call_count == 0
     warning_messages = [call.args[0] for call in mock_echo.warning.call_args_list]
-    assert any("--mongodb-port" in msg and "server is already installed" in msg for msg in warning_messages)
+    assert any("--postgres-port" in msg and "server is already installed" in msg for msg in warning_messages)
 
 
 @_patch_all_steps
@@ -4028,9 +4043,6 @@ def _server_config_kwargs(**overrides: object) -> dict:
         "local_image": False,
         "directory": DF_SERVER_DIRECTORY,
         "docker_network": DF_INFRA_DOCKER_NETWORK,
-        "mongodb_port": DF_MONGO_PORT,
-        "mongodb_username": "",
-        "mongodb_password": "",
         "falkordb_active": False,
         "falkordb_url": DF_FALKORDB_URL,
         "falkordb_username": "",
@@ -4819,6 +4831,86 @@ def test_install_refuses_image_before_any_prompt_or_config_step(
     assert mock_echo.prompt_until_valid.call_count == 0
     assert mock_infra_config.call_count == 0
     assert mock_save_state.call_count == 0
+
+
+@_patch_all_steps
+def test_install_refuses_mongo_reinstall_before_any_prompt_or_config_step(
+    mock_server_config_to_dict: Mock,
+    mock_server_config_from_dict: Mock,
+    mock_server_config: Mock,
+    mock_infra_config_to_dict: Mock,
+    mock_infra_config_from_dict: Mock,
+    mock_infra_config: Mock,
+    mock_install_directory_intact: Mock,
+    mock_is_service_running: Mock,
+    mock_assert_docker: Mock,
+    mock_load_state: Mock,
+    mock_save_state: Mock,
+    mock_delete_state: Mock,
+    mock_update_project: Mock,
+    mock_create_workspace: Mock,
+    mock_get_token_from_login: Mock,
+    mock_set_default_server_directory: Mock,
+    mock_server_post_start_action: Mock,
+    mock_server_start: Mock,
+    mock_server_install_apply: Mock,
+    mock_infra_post_start_action: Mock,
+    mock_infra_start: Mock,
+    mock_infra_install_apply: Mock,
+    mock_echo: Mock,
+    mock_env_get: Mock,
+    mock_refuse_mongo_reinstall: Mock,
+    mock_resolve_install_image: Mock,
+    tmp_path: Path,
+) -> None:
+    mock_load_state.return_value = None
+    mock_refuse_mongo_reinstall.side_effect = InstallError("data is in MongoDB")
+
+    with pytest.raises(InstallError, match="data is in MongoDB"):
+        install(server_directory=tmp_path)
+
+    assert mock_refuse_mongo_reinstall.call_args == mock.call(tmp_path)
+    assert [call.args[0] for call in mock_resolve_install_image.call_args_list] == ["Infra"]
+    assert mock_echo.prompt_until_valid.call_count == 0
+    assert mock_infra_config.call_count == 0
+    assert mock_save_state.call_count == 0
+
+
+@_patch_all_steps
+def test_install_resume_does_not_refuse_mongo_after_server_config_step(
+    mock_server_config_to_dict: Mock,
+    mock_server_config_from_dict: Mock,
+    mock_server_config: Mock,
+    mock_infra_config_to_dict: Mock,
+    mock_infra_config_from_dict: Mock,
+    mock_infra_config: Mock,
+    mock_install_directory_intact: Mock,
+    mock_is_service_running: Mock,
+    mock_assert_docker: Mock,
+    mock_load_state: Mock,
+    mock_save_state: Mock,
+    mock_delete_state: Mock,
+    mock_update_project: Mock,
+    mock_create_workspace: Mock,
+    mock_get_token_from_login: Mock,
+    mock_set_default_server_directory: Mock,
+    mock_server_post_start_action: Mock,
+    mock_server_start: Mock,
+    mock_server_install_apply: Mock,
+    mock_infra_post_start_action: Mock,
+    mock_infra_start: Mock,
+    mock_infra_install_apply: Mock,
+    mock_echo: Mock,
+    mock_env_get: Mock,
+    mock_refuse_mongo_reinstall: Mock,
+) -> None:
+    mock_load_state.return_value = SuiteInstallState(completed_steps=[STEP_INFRA_CONFIG, STEP_SERVER_CONFIG])
+    mock_get_token_from_login.return_value = "token"
+    mock_create_workspace.return_value = _make_workspace()
+
+    install(admin_name="Admin", admin_email="admin@example.com", admin_password="Sup3r$ecret!", resume=True)
+
+    assert mock_refuse_mongo_reinstall.call_count == 0
 
 
 @_patch_all_steps
@@ -5803,3 +5895,21 @@ def test_install_saves_workspace_configuration_in_state_after_its_step(
     assert saved
     assert all(config == answers for _, config, _ in saved)
     assert all(apply is not None and apply["port"] == 3100 for _, _, apply in saved)
+
+
+@mock.patch("deepfellow.suite.utils.install.server_resolve")
+@mock.patch("deepfellow.suite.utils.install.server_inspect")
+def test_server_config_forwards_postgres_options(mock_server_inspect: Mock, mock_server_resolve: Mock) -> None:
+    from deepfellow.suite.utils.install import _server_config
+
+    _server_config(
+        _make_infra_config(),
+        "Admin",
+        "admin@example.com",
+        "Sup3r$ecret!",
+        False,
+        **_server_config_kwargs(postgres_port=5433, postgres_username="pg", postgres_password="pw"),
+    )
+
+    kwargs = mock_server_resolve.call_args.kwargs
+    assert (kwargs["postgres_port"], kwargs["postgres_username"], kwargs["postgres_password"]) == (5433, "pg", "pw")

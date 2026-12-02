@@ -13,12 +13,29 @@ from deepfellow.common.defaults import (
     DOCKER_COMPOSE_CONFIG_FILENAME,
     DOCKER_COMPOSE_RABBITMQ,
 )
-from deepfellow.server.update import _resolve_image, update
+from deepfellow.common.state import state
+from deepfellow.server.update import _offer_postgres_migration, _resolve_image, update
 from deepfellow.server.utils.configure import NightshiftConfig
 
 DF_SERVER_IMAGE = f"{DF_SERVER_IMAGE_HUB}:1.2.3"
 
-pytestmark = pytest.mark.usefixtures("_unversioned_cli")
+pytestmark = pytest.mark.usefixtures("_unversioned_cli", "install_on_postgres", "record_legacy_db_backend")
+
+
+@pytest.fixture
+def install_on_postgres(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Every update test runs on a PostgreSQL install, so the migration offer stays out of the way unless asked."""
+    mocked = Mock(return_value="postgres")
+    monkeypatch.setattr("deepfellow.server.update.get_db_backend", mocked)
+    return mocked
+
+
+@pytest.fixture
+def record_legacy_db_backend(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Keep update tests from rewriting the install files to record the legacy backend."""
+    mocked = Mock(return_value=False)
+    monkeypatch.setattr("deepfellow.server.update.record_legacy_db_backend", mocked)
+    return mocked
 
 
 @pytest.fixture
@@ -1230,6 +1247,70 @@ def test_update_skips_pull_when_already_up_to_date(
     assert mock_warn_nightshift_declined.call_count == 0
 
 
+@mock.patch("deepfellow.server.update._offer_postgres_migration")
+@mock.patch("deepfellow.server.update.migrate_mongo_to_app_user")
+@mock.patch("deepfellow.server.update.is_legacy_mongo_install")
+@mock.patch("deepfellow.server.update.get_running_service_image")
+@mock.patch("deepfellow.server.update.get_newest_image_tag")
+@mock.patch("deepfellow.server.update.warn_nightshift_declined")
+@mock.patch("deepfellow.server.update.add_nightshift_to_install")
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition")
+@mock.patch("deepfellow.server.update.has_nightshift_service")
+@mock.patch("deepfellow.server.update.reconcile_nightshift_running_state")
+@mock.patch("deepfellow.server.update.start_server")
+@mock.patch("deepfellow.server.update.stop_server")
+@mock.patch("deepfellow.server.update.run")
+@mock.patch("deepfellow.server.update.env_set")
+@mock.patch("deepfellow.server.update.save_compose_file")
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_already_up_to_date_records_backend_and_offers_migration(
+    mock_check: Mock,
+    mock_assert_docker: Mock,
+    mock_read: Mock,
+    mock_echo: Mock,
+    mock_load: Mock,
+    mock_save: Mock,
+    mock_env_set: Mock,
+    mock_run: Mock,
+    mock_stop: Mock,
+    mock_start: Mock,
+    mock_reconcile: Mock,
+    mock_has_nightshift_service: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_add_nightshift_to_install: Mock,
+    mock_warn_nightshift_declined: Mock,
+    mock_newest: Mock,
+    mock_running_image: Mock,
+    mock_is_legacy_mongo_install: Mock,
+    mock_migrate_mongo: Mock,
+    mock_offer_postgres_migration: Mock,
+    record_legacy_db_backend: Mock,
+    compose_data: dict,
+    default_update_kwargs: dict,
+) -> None:
+    newest = f"{DF_SERVER_IMAGE_HUB}:v1.2.4"
+    mock_read.return_value = {"df_server_image": newest}
+    mock_load.return_value = compose_data
+    mock_has_nightshift_service.return_value = True
+    mock_resolve_nightshift_addition.return_value = None
+    mock_is_legacy_mongo_install.return_value = False
+    mock_newest.return_value = newest
+    mock_running_image.return_value = newest
+
+    update(**default_update_kwargs)
+
+    directory = default_update_kwargs["directory"]
+    assert mock_run.call_count == 0
+    assert record_legacy_db_backend.call_count == 1
+    assert record_legacy_db_backend.call_args == mock.call(directory)
+    assert mock_offer_postgres_migration.call_count == 1
+    assert mock_offer_postgres_migration.call_args == mock.call(directory)
+
+
 @mock.patch("deepfellow.server.update.migrate_mongo_to_app_user")
 @mock.patch("deepfellow.server.update.is_legacy_mongo_install")
 @mock.patch("deepfellow.server.update.get_running_service_image")
@@ -2155,3 +2236,122 @@ def test_resolve_image_pins_newest_release_when_installed_image_is_latest(mock_g
     result: str = _resolve_image(None, None, f"{DF_SERVER_IMAGE_HUB}:latest")
 
     assert result == f"{DF_SERVER_IMAGE_HUB}:1.2.0"
+
+
+@mock.patch("deepfellow.server.update.migrate_database")
+@mock.patch("deepfellow.server.update.echo")
+def test_offer_postgres_migration_prints_hint_and_runs_migrate_when_accepted(
+    mock_echo: Mock, mock_migrate_database: Mock, install_on_postgres: Mock, tmp_path: Path
+) -> None:
+    install_on_postgres.return_value = "mongo"
+    mock_echo.confirm.return_value = True
+
+    _offer_postgres_migration(tmp_path)
+
+    assert mock_echo.info.call_count == 1
+    assert "deepfellow server database migrate" in mock_echo.info.call_args.args[0]
+    assert "deprecated" in mock_echo.info.call_args.args[0]
+    assert "from 0.43" in mock_echo.info.call_args.args[0]
+    assert mock_echo.confirm.call_args.kwargs == {"default": False, "ignore_yes": True}
+    assert mock_migrate_database.call_args == mock.call(tmp_path, confirmed=True)
+
+
+@mock.patch("deepfellow.server.update.migrate_database")
+@mock.patch("deepfellow.server.update.echo")
+def test_offer_postgres_migration_only_hints_when_server_not_restarted(
+    mock_echo: Mock, mock_migrate_database: Mock, install_on_postgres: Mock, tmp_path: Path
+) -> None:
+    install_on_postgres.return_value = "mongo"
+    mock_echo.confirm.return_value = True
+
+    _offer_postgres_migration(tmp_path, server_restarted=False)
+
+    assert "deepfellow server restart" in mock_echo.info.call_args.args[0]
+    assert mock_echo.confirm.call_count == 0
+    assert mock_migrate_database.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.migrate_database")
+@mock.patch("deepfellow.server.update.echo")
+def test_offer_postgres_migration_keeps_mongo_when_declined(
+    mock_echo: Mock, mock_migrate_database: Mock, install_on_postgres: Mock, tmp_path: Path
+) -> None:
+    install_on_postgres.return_value = "mongo"
+    mock_echo.confirm.return_value = False
+
+    _offer_postgres_migration(tmp_path)
+
+    assert mock_echo.info.call_count == 1
+    assert mock_migrate_database.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.migrate_database")
+@mock.patch("deepfellow.server.update.echo")
+def test_offer_postgres_migration_is_silent_on_postgres_install(
+    mock_echo: Mock, mock_migrate_database: Mock, tmp_path: Path
+) -> None:
+    _offer_postgres_migration(tmp_path)
+
+    assert mock_echo.info.call_count == 0
+    assert mock_echo.confirm.call_count == 0
+    assert mock_migrate_database.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.has_nightshift_service", return_value=True)
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition", return_value=None)
+@mock.patch("deepfellow.server.update.reconcile_nightshift_running_state")
+@mock.patch("deepfellow.server.update.start_server")
+@mock.patch("deepfellow.server.update.stop_server")
+@mock.patch("deepfellow.server.update.run")
+@mock.patch("deepfellow.server.update.env_set")
+@mock.patch("deepfellow.server.update.save_compose_file")
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.migrate_database")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_of_mongo_install_never_changes_backend(
+    mock_check: Mock,
+    mock_assert_docker: Mock,
+    mock_read: Mock,
+    mock_echo: Mock,
+    mock_migrate_database: Mock,
+    mock_load: Mock,
+    mock_save: Mock,
+    mock_env_set: Mock,
+    mock_run: Mock,
+    mock_stop: Mock,
+    mock_start: Mock,
+    mock_reconcile: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_has_nightshift_service: Mock,
+    install_on_postgres: Mock,
+    server_values: dict,
+    compose_data: dict,
+    default_update_kwargs: dict,
+) -> None:
+    install_on_postgres.return_value = "mongo"
+    mock_read.return_value = server_values
+    mock_load.return_value = compose_data
+    mock_echo.confirm.side_effect = lambda message, **kwargs: "restart" in message
+
+    update(**default_update_kwargs)
+
+    assert mock_migrate_database.call_count == 0
+    assert all("DB_BACKEND" not in str(call) for call in mock_env_set.call_args_list)
+    assert all("postgres" not in str(call) for call in mock_save.call_args_list)
+
+
+@mock.patch("deepfellow.server.update.migrate_database")
+def test_offer_postgres_migration_non_interactive_only_hints_even_with_yes(
+    mock_migrate_database: Mock, install_on_postgres: Mock, tmp_path: Path
+) -> None:
+    install_on_postgres.return_value = "mongo"
+    state.non_interactive, state.yes = True, True
+    try:
+        _offer_postgres_migration(tmp_path)
+    finally:
+        state.non_interactive, state.yes = False, False
+
+    assert mock_migrate_database.call_count == 0

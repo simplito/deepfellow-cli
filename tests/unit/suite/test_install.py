@@ -19,7 +19,7 @@ from deepfellow.common.defaults import (
     DF_INFRA_IMAGE_HUB,
     DF_INFRA_PORT,
     DF_INFRA_STORAGE_DIR,
-    DF_MONGO_PORT,
+    DF_POSTGRES_PORT,
     DF_RABBITMQ_URL,
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
@@ -96,9 +96,9 @@ def default_install_kwargs() -> dict:
         "skip_version_check": False,
         "server_directory": DF_SERVER_DIRECTORY.resolve(),
         "docker_network": DF_INFRA_DOCKER_NETWORK,
-        "mongodb_port": DF_MONGO_PORT,
-        "mongodb_username": "",
-        "mongodb_password": "",
+        "postgres_port": DF_POSTGRES_PORT,
+        "postgres_username": "",
+        "postgres_password": "",
         "falkordb_active": False,
         "falkordb_url": DF_FALKORDB_URL,
         "falkordb_username": "",
@@ -366,7 +366,7 @@ def test_install_command_forwards_bind_addresses(
 
 
 @mock.patch("deepfellow.suite.install.install_util")
-def test_install_command_forwards_falkordb_and_mongodb_and_otel_options(
+def test_install_command_forwards_falkordb_and_otel_options(
     mock_install_util: Mock,
     default_install_kwargs: dict,
 ) -> None:
@@ -374,9 +374,6 @@ def test_install_command_forwards_falkordb_and_mongodb_and_otel_options(
         ctx=dummy_ctx(),
         **{
             **default_install_kwargs,
-            "mongodb_port": 27018,
-            "mongodb_username": "dfuser",
-            "mongodb_password": "dfpass",
             "falkordb_active": True,
             "falkordb_url": "my-falkordb:6379",
             "falkordb_username": "graphuser",
@@ -386,9 +383,6 @@ def test_install_command_forwards_falkordb_and_mongodb_and_otel_options(
     )
 
     call_kwargs = mock_install_util.call_args.kwargs
-    assert call_kwargs["mongodb_port"] == 27018
-    assert call_kwargs["mongodb_username"] == "dfuser"
-    assert call_kwargs["mongodb_password"] == "dfpass"
     assert call_kwargs["falkordb_active"] is True
     assert call_kwargs["falkordb_url"] == "my-falkordb:6379"
     assert call_kwargs["falkordb_username"] == "graphuser"
@@ -470,3 +464,33 @@ def test_install_command_rejects_invalid_workspace_option_before_installing(
 
     assert result.exit_code == 2
     assert mock_install_util.call_count == 0
+
+
+@mock.patch("deepfellow.suite.install.install_util")
+def test_install_command_forwards_postgres_options(
+    mock_install_util: Mock,
+    default_install_kwargs: dict,
+) -> None:
+    install_command(
+        ctx=dummy_ctx(),
+        **{
+            **default_install_kwargs,
+            "postgres_port": 5433,
+            "postgres_username": "pg",
+            "postgres_password": "pg-secret",
+        },
+    )
+
+    kwargs = mock_install_util.call_args.kwargs
+    assert (kwargs["postgres_port"], kwargs["postgres_username"], kwargs["postgres_password"]) == (
+        5433,
+        "pg",
+        "pg-secret",
+    )
+
+
+def test_install_command_has_no_database_choice_or_mongodb_options() -> None:
+    result = runner.invoke(app, ["--help"])
+
+    assert "--db-backend" not in result.output
+    assert "--mongodb-" not in result.output

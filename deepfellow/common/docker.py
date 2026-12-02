@@ -25,6 +25,7 @@ from deepfellow.common.defaults import (
 )
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import DockerNetworkError, DockerSocketNotFoundError, reraise_if_debug
+from deepfellow.common.files import write_file_atomically
 from deepfellow.common.system import run
 from deepfellow.common.tls import SSL_FILE_MODES, CAError, is_ip_address, local_names, write_ca_bundle, write_ssl_file
 
@@ -111,7 +112,8 @@ def save_compose_file(
     file_info: str = "Docker Compose configuration",
 ) -> None:
     """Saves Docker Compose configuration to YAML file."""
-    compose_file.write_text(yaml.dump(compose_dict, default_flow_style=False, sort_keys=False, width=1000))
+    # Atomic: a signal mid-write (e.g. SIGTERM during `server database migrate`) must not truncate it.
+    write_file_atomically(compose_file, yaml.dump(compose_dict, default_flow_style=False, sort_keys=False, width=1000))
     msg = echo.debug if quiet else echo.info
     remove_old_docker_compose(compose_file)
     msg(f"Saved {file_info} to {compose_file.as_posix()}")

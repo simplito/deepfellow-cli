@@ -26,7 +26,7 @@ from deepfellow.common.state import state
 # Every service a server install (of any CLI version) creates whose port is internal-only. A
 # service the user added to compose.yaml themselves, e.g. a reverse proxy, is never touched.
 INTERNAL_SERVICES = frozenset(
-    {"mongo", "qdrant", "milvus", "etcd", "minio", "seaweedfs", "falkordb", "rabbitmq", "otel-collector"}
+    {"mongo", "postgres", "qdrant", "milvus", "etcd", "minio", "seaweedfs", "falkordb", "rabbitmq", "otel-collector"}
 )
 
 
