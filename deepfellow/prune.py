@@ -9,7 +9,12 @@ import typer
 
 from deepfellow.cli.uninstall import _build_uninstall_command, _down_docker_compose
 from deepfellow.cli.utils.command_resolver import resolve_cli_command
-from deepfellow.common.defaults import DF_DEEPFELLOW_DIRECTORY, DF_INFRA_DIRECTORY, DF_WORKSPACE_DIRECTORY
+from deepfellow.common.defaults import (
+    DF_DEEPFELLOW_DIRECTORY,
+    DF_INFRA_DIRECTORY,
+    DF_TI_DIRECTORY,
+    DF_WORKSPACE_DIRECTORY,
+)
 from deepfellow.common.echo import echo
 from deepfellow.common.system import rmtree, run
 from deepfellow.server.utils.options import get_default_server_directory
@@ -56,7 +61,7 @@ def _prune_workspace(directory: Path) -> None:
 
 @app.command()
 def prune() -> None:
-    """Remove everything: DeepFellow Workspace, Server, Infra, the CLI, and ~/.deepfellow/.
+    """Remove everything: DeepFellow Workspace, Server, Threat Intelligence, Infra, the CLI, and ~/.deepfellow/.
 
     Resolves the uninstall command and configured server directory up front, before
     the steps that wipe the config holding them. Package removal runs last because it
@@ -69,8 +74,10 @@ def prune() -> None:
 
     server_directory = get_default_server_directory()
 
+    # Users of a service go before it: Workspace uses Server, Server uses TI, and TI uses Infra.
     _prune_workspace(DF_WORKSPACE_DIRECTORY)
     _prune_service("Server", server_directory)
+    _prune_service("Threat Intelligence", DF_TI_DIRECTORY)
     _prune_service("Infra", DF_INFRA_DIRECTORY)
 
     if DF_DEEPFELLOW_DIRECTORY.exists():

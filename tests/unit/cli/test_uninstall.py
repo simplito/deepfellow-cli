@@ -26,6 +26,7 @@ def deepfellow_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("deepfellow.cli.uninstall.DF_INFRA_DIRECTORY", tmp_path / ".deepfellow" / "infra")
     monkeypatch.setattr("deepfellow.cli.uninstall.DF_SERVER_DIRECTORY", tmp_path / ".deepfellow" / "server")
     monkeypatch.setattr("deepfellow.cli.uninstall.DF_WORKSPACE_DIRECTORY", tmp_path / ".deepfellow" / "workspace")
+    monkeypatch.setattr("deepfellow.cli.uninstall.DF_TI_DIRECTORY", tmp_path / ".deepfellow" / "ti")
 
 
 @mock.patch("deepfellow.cli.uninstall.run", return_value="deepfellow-cli 0.4.0")
@@ -357,3 +358,35 @@ def test_uninstall_keeps_data_when_user_declines_prune(
     assert mock_run.call_count == 1
     assert mock_down.call_count == 0
     assert mock_rmtree.call_count == 0
+
+
+@mock.patch("deepfellow.cli.uninstall.DF_TI_DIRECTORY")
+@mock.patch("deepfellow.cli.uninstall.DF_SERVER_DIRECTORY")
+@mock.patch("deepfellow.cli.uninstall.DF_INFRA_DIRECTORY")
+@mock.patch("deepfellow.cli.uninstall.rmtree")
+@mock.patch("deepfellow.cli.uninstall._down_docker_compose")
+@mock.patch("deepfellow.cli.uninstall.echo")
+@mock.patch("deepfellow.cli.uninstall.run", return_value="ok")
+@mock.patch("deepfellow.cli.uninstall.resolve_cli_command", return_value=_UV_UNINSTALL_CMD)
+def test_uninstall_prune_removes_threat_intelligence_containers_after_server(
+    mock_resolve: Mock,
+    mock_run: Mock,
+    mock_echo: Mock,
+    mock_down: Mock,
+    mock_rmtree: Mock,
+    mock_infra_dir: Mock,
+    mock_server_dir: Mock,
+    mock_ti_dir: Mock,
+) -> None:
+    mock_ti_dir.exists.return_value = True
+    mock_server_dir.exists.return_value = True
+    mock_infra_dir.exists.return_value = True
+
+    uninstall(prune=True)
+
+    assert mock_down.call_args_list == [
+        mock.call(mock_infra_dir),
+        mock.call(mock_server_dir),
+        mock.call(mock_ti_dir),
+    ]
+    assert mock.call("DeepFellow Threat Intelligence containers removed.") in mock_echo.success.call_args_list

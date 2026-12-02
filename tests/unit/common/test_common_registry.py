@@ -9,11 +9,11 @@ import pytest
 import typer
 
 from deepfellow.common.registry import (
-    _image_tag,
     _parse_tag,
     assert_cli_compatible,
     assert_not_downgrade,
     get_newest_image_tag,
+    image_tag,
     list_image_tags,
     newest_semver_tag,
     resolve_install_image,
@@ -361,7 +361,7 @@ def test_assert_cli_compatible_passes_any_image_for_dev_build_of_cli(mock_cli_ve
     ],
 )
 def test_image_tag_reads_tag_of_last_path_segment(image: str, expected: str | None) -> None:
-    result = _image_tag(image)
+    result = image_tag(image)
 
     assert result == expected
 

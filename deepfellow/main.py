@@ -23,6 +23,7 @@ from .otel import app as otel_app
 from .prune import app as prune_app
 from .server import app as server_app
 from .suite import app as suite_app
+from .ti import app as ti_app
 from .update import app as update_app
 from .workspace import app as workspace_app
 
@@ -117,6 +118,7 @@ app.add_typer(server_app, name="server")
 app.add_typer(
     suite_app, name="suite", help="One-step installation for infra, server, tools and automatic configuration."
 )
+app.add_typer(ti_app, name="ti", help="Install and manage DeepFellow Threat Intelligence.")
 app.add_typer(update_app)
 app.add_typer(workspace_app, name="workspace", help="Install and remove DeepFellow Workspace.")
 
