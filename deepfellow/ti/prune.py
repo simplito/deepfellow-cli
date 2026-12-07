@@ -12,6 +12,7 @@ from deepfellow.common.echo import echo
 from deepfellow.common.install import assert_docker
 from deepfellow.common.system import rmtree, run
 from deepfellow.ti.utils.options import directory_option
+from deepfellow.ti.utils.server import warn_server_blocks_without_ti
 
 app = typer.Typer()
 
@@ -31,3 +32,7 @@ def prune(directory: Path = directory_option("DeepFellow Threat Intelligence dir
     echo.info("Removing DeepFellow Threat Intelligence files.")
     rmtree(directory)
     echo.success("DeepFellow Threat Intelligence pruned.")
+    warn_server_blocks_without_ti(
+        "Turn the guards off with 'ti disconnect', or run 'ti connect' again after you reinstall TI, since the "
+        "reinstall makes a new TI_API_KEY."
+    )

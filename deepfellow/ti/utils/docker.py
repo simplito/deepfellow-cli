@@ -7,7 +7,13 @@ from pathlib import Path
 
 import typer
 
-from deepfellow.common.defaults import DF_INFRA_DOCKER_NETWORK, DF_TI_PORT, TI_APP_SERVICE
+from deepfellow.common.defaults import (
+    DF_INFRA_DOCKER_NETWORK,
+    DF_TI_CONTAINER_PORT,
+    DF_TI_PORT,
+    SERVER_CONTAINER_NAME,
+    TI_APP_SERVICE,
+)
 from deepfellow.common.docker import DockerError, ensure_network, is_service_running_or_raise, local_url
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import DockerNetworkError, reraise_if_debug
@@ -67,6 +73,36 @@ def ti_url(directory: Path) -> str:
     """
     env = read_existing_env(directory)
     return local_url(env.get(PORT_KEY) or DF_TI_PORT, env.get(BIND_ADDRESS_KEY))
+
+
+def ti_network_url() -> str:
+    """URL other containers on the infra network reach TI at.
+
+    Returns:
+        The URL built from the TI service name and its container port.
+    """
+    return f"http://{TI_APP_SERVICE}:{DF_TI_CONTAINER_PORT}"
+
+
+def server_on_ti_network(directory: Path) -> bool:
+    """Tell whether the DeepFellow Server container is on the Docker network of TI.
+
+    Args:
+        directory: TI install directory.
+
+    Returns:
+        Whether it is on the network; `False` when Docker cannot be asked.
+    """
+    network = read_existing_env(directory).get(DOCKER_NETWORK_KEY) or DF_INFRA_DOCKER_NETWORK
+    try:
+        containers = run(
+            ["docker", "network", "inspect", network, "--format", "{{range .Containers}}{{.Name}} {{end}}"],
+            capture_output=True,
+            raises=DockerError,
+        )
+    except DockerError:
+        return False
+    return SERVER_CONTAINER_NAME in (containers or "").split()
 
 
 def stop_ti(directory: Path) -> None:

@@ -9,10 +9,9 @@ from pathlib import Path
 import typer
 from rich.markup import escape
 
-from deepfellow.common.defaults import DF_TI_CONTAINER_PORT, TI_APP_SERVICE
 from deepfellow.common.echo import echo
 from deepfellow.common.registry import image_tag
-from deepfellow.ti.utils.docker import ti_running, ti_url
+from deepfellow.ti.utils.docker import ti_network_url, ti_running, ti_url
 from deepfellow.ti.utils.install import IMAGE_KEY, read_installed_env
 from deepfellow.ti.utils.options import directory_option
 from deepfellow.ti.utils.validation import check_ti_directory
@@ -56,7 +55,7 @@ def _summary(directory: Path, env: Mapping[str, str], secret: bool) -> list[str]
         _line("Directory", _plain(str(directory))),
         _line("Running", _plain(_running(directory))),
         _line("Local address", _plain(ti_url(directory))),
-        _line("Address on the infra network", _plain(f"http://{TI_APP_SERVICE}:{DF_TI_CONTAINER_PORT}")),
+        _line("Address on the infra network", _plain(ti_network_url())),
         _line("API key", _secret(env.get("TI_API_KEY"), secret)),
         _line("Admin API key", _secret(env.get("TI_ADMIN_API_KEY"), secret)),
         _line("DeepFellow Infra URL", _plain(env.get("DF_INFRA_URL"))),

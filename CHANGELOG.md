@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added
+
+- `ti connect` connects DeepFellow Server to DeepFellow Threat Intelligence: it saves the TI address, API key and the input and output workflows in the Server config and turns on the TI guards. `--input-workflow` and `--output-workflow` pick the workflows; `--ti-url` sets the address when the Server does not reach TI on the shared Docker network; without it, the command warns when no Server container is on that network. It also warns that the Server blocks the requests the TI guards check while TI is down, unless `ti_fail_open` is `"true"`; `ti stop`, `ti uninstall` and `ti prune` repeat this warning
+- `ti disconnect` turns off the TI guards, the file guard too, and removes the TI settings from the Server config
+
+### Changed
+
+- Server commands in `--non-interactive` mode without a valid login say how to log in with `server login` instead of asking for a value in args
+
 ## [0.42.0] - 2026-12-02
 
 ### Added

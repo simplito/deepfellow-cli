@@ -21,6 +21,7 @@ runner = CliRunner()
         ["logs"],
         ["update"],
         ["info"],
+        ["connect"],
         ["env", "info"],
         ["env", "set", "LOG_LEVEL", "INFO"],
     ],
@@ -47,6 +48,8 @@ def test_ti_help_lists_all_commands() -> None:
         "logs",
         "update",
         "info",
+        "connect",
+        "disconnect",
         "env",
     ):
         assert name in result.output
@@ -62,6 +65,12 @@ def test_ti_env_help_lists_info_and_set() -> None:
 
 def test_ti_update_rejects_image_and_tag_together() -> None:
     result = runner.invoke(app, ["ti", "update", "--image", "img:1", "--tag", "v1.0.0"])
+
+    assert result.exit_code == 2
+
+
+def test_ti_connect_rejects_invalid_ti_url() -> None:
+    result = runner.invoke(app, ["ti", "connect", "--ti-url", "not-a-url"])
 
     assert result.exit_code == 2
 
