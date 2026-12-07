@@ -9,8 +9,30 @@ import httpx
 import typer
 
 from deepfellow.common.config import read_env_file, save_env_file
-from deepfellow.common.echo import echo
+from deepfellow.common.echo import echo, is_interactive
 from deepfellow.common.validation import validate_email, validate_truthy
+
+
+def _login_or_exit(secrets_file: Path, server: str) -> str:
+    """Log in, or exit with the command to log in when there is no prompt to ask for the credentials.
+
+    Args:
+        secrets_file (Path): DeepFellow Server secrets
+        server (str): DeepFellow Server URL
+
+    Returns:
+        token string
+
+    Raises:
+        typer.Exit in non-interactive mode
+    """
+    if not is_interactive():
+        echo.error(
+            f"You are not logged in to DeepFellow Server at {server}. Log in first with "
+            f"'deepfellow server login --url {server}'; without a prompt, pass --email and --password, or --token."
+        )
+        raise typer.Exit(1)
+    return get_token_from_login(secrets_file, server)
 
 
 def get_token(secrets_file: Path, server: str) -> str:
@@ -32,7 +54,7 @@ def get_token(secrets_file: Path, server: str) -> str:
     token = secrets.get("DF_USER_TOKEN")
     if token is None:
         echo.debug("Token not found in secrets file or it does not exist. Falling back to login.")
-        return get_token_from_login(secrets_file, server)
+        return _login_or_exit(secrets_file, server)
 
     # Authenticate to check if user is able to log in.
     url = f"{server}/auth/me"
@@ -50,7 +72,7 @@ def get_token(secrets_file: Path, server: str) -> str:
                 return new_token
 
             echo.error("Token refresh failed. Falling back to login.")
-            return get_token_from_login(secrets_file, server)
+            return _login_or_exit(secrets_file, server)
 
         response.raise_for_status()
     except httpx.HTTPError as exc:

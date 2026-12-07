@@ -560,6 +560,9 @@ TI_APP_SERVICE = "ti"
 # Compose prefixes volumes with the project (directory) name, e.g. ti_plugins.
 TI_PLUGINS_VOLUME = "plugins"
 TI_WORKFLOWS_VOLUME = "workflows"
+TI_INPUT_GUARD_PLUGIN = "df_ti_input_guard"
+TI_OUTPUT_GUARD_PLUGIN = "df_ti_output_guard"
+TI_FILE_GUARD_PLUGIN = "df_ti_file_guard"
 
 DF_FALKORDB_URL = "falkordb:6379"
 DF_FALKORDB_PORT = 6379

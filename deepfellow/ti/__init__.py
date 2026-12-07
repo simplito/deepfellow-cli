@@ -5,6 +5,8 @@
 
 import typer
 
+from .connect import app as connect_app
+from .disconnect import app as disconnect_app
 from .env_command import app as env_app
 from .info import app as info_app
 from .install import app as install_app
@@ -29,4 +31,6 @@ app.add_typer(status_app)
 app.add_typer(logs_app)
 app.add_typer(update_app)
 app.add_typer(info_app)
+app.add_typer(connect_app)
+app.add_typer(disconnect_app)
 app.add_typer(env_app, name="env", help="Manage DeepFellow Threat Intelligence settings.")

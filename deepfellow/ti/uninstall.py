@@ -12,6 +12,7 @@ from deepfellow.common.echo import echo
 from deepfellow.common.install import assert_docker
 from deepfellow.common.system import run
 from deepfellow.ti.utils.options import directory_option
+from deepfellow.ti.utils.server import warn_server_blocks_without_ti
 
 app = typer.Typer()
 
@@ -33,3 +34,4 @@ def uninstall(directory: Path = directory_option("DeepFellow Threat Intelligence
         "DeepFellow Threat Intelligence uninstalled. Kept: its plugins and workflows (Docker volumes), "
         f"{directory / '.env'} and {directory / DOCKER_COMPOSE_CONFIG_FILENAME}."
     )
+    warn_server_blocks_without_ti("Turn the guards off with 'ti disconnect'.")

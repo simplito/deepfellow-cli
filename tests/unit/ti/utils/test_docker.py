@@ -10,7 +10,7 @@ import typer
 
 from deepfellow.common.docker import DockerError
 from deepfellow.common.exceptions import DockerNetworkError
-from deepfellow.ti.utils.docker import offer_restart, start_ti, stop_ti, ti_running, ti_url
+from deepfellow.ti.utils.docker import offer_restart, server_on_ti_network, start_ti, stop_ti, ti_running, ti_url
 
 UP = ["docker", "compose", "up", "-d", "--wait", "--remove-orphans"]
 
@@ -125,6 +125,34 @@ def test_ti_url_uses_port_and_bind_address_from_env(tmp_path: Path) -> None:
 
 def test_ti_url_without_env_uses_default_port(tmp_path: Path) -> None:
     assert ti_url(tmp_path) == "http://localhost:8421"
+
+
+@pytest.mark.parametrize(
+    ("containers", "expected"), [("ti server infra \n", True), ("ti infra \n", False), ("", False)]
+)
+@mock.patch("deepfellow.ti.utils.docker.run")
+def test_server_on_ti_network_looks_for_server_container_on_network_from_env(
+    mock_run: Mock, containers: str, expected: bool, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text('DF_TI_DOCKER_NETWORK="my-net"\n')
+    mock_run.return_value = containers
+
+    result = server_on_ti_network(tmp_path)
+
+    assert result is expected
+    assert mock_run.call_args == mock.call(
+        ["docker", "network", "inspect", "my-net", "--format", "{{range .Containers}}{{.Name}} {{end}}"],
+        capture_output=True,
+        raises=DockerError,
+    )
+
+
+@mock.patch("deepfellow.ti.utils.docker.run", side_effect=DockerError("no network"))
+def test_server_on_ti_network_without_network_returns_false(mock_run: Mock, tmp_path: Path) -> None:
+    result = server_on_ti_network(tmp_path)
+
+    assert result is False
+    assert mock_run.call_args.args[0][3] == "deepfellow-infra-net"
 
 
 @mock.patch("deepfellow.ti.utils.docker.is_service_running_or_raise", side_effect=DockerError("no docker"))

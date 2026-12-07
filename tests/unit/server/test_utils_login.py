@@ -252,7 +252,9 @@ def test_get_token_valid_token_returns_without_refresh(
 
 @mock.patch("deepfellow.server.utils.login.get_token_from_login", return_value="dfuser_fresh")
 @mock.patch("deepfellow.server.utils.login.read_env_file", return_value={})
+@mock.patch("deepfellow.server.utils.login.is_interactive", return_value=True)
 def test_get_token_no_token_in_secrets_falls_back_to_login(
+    mock_interactive: mock.Mock,
     mock_read: mock.Mock,
     mock_login: mock.Mock,
     tmp_path: Path,
@@ -264,6 +266,30 @@ def test_get_token_no_token_in_secrets_falls_back_to_login(
 
     assert result == "dfuser_fresh"
     assert mock_login.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.login.echo")
+@mock.patch("deepfellow.server.utils.login.get_token_from_login")
+@mock.patch("deepfellow.server.utils.login.read_env_file", return_value={})
+@mock.patch("deepfellow.server.utils.login.is_interactive", return_value=False)
+def test_get_token_no_token_non_interactive_exits_without_login(
+    mock_interactive: mock.Mock,
+    mock_read: mock.Mock,
+    mock_login: mock.Mock,
+    mock_echo: mock.Mock,
+    tmp_path: Path,
+):
+    secrets_file = tmp_path / "secrets"
+    secrets_file.touch()
+
+    with pytest.raises(typer.Exit):
+        get_token(secrets_file, SERVER)
+
+    assert mock_login.call_count == 0
+    assert mock_echo.error.call_args == mock.call(
+        f"You are not logged in to DeepFellow Server at {SERVER}. Log in first with "
+        f"'deepfellow server login --url {SERVER}'; without a prompt, pass --email and --password, or --token."
+    )
 
 
 @mock.patch("deepfellow.server.utils.login.read_env_file", return_value={"DF_USER_TOKEN": "dfuser_valid"})
@@ -306,7 +332,9 @@ def test_get_token_401_refresh_succeeds(
 @mock.patch("deepfellow.server.utils.login.try_refresh_token", return_value=None)
 @mock.patch("deepfellow.server.utils.login.read_env_file", return_value={"DF_USER_TOKEN": "dfuser_expired"})
 @mock.patch("deepfellow.server.utils.login.httpx.get")
+@mock.patch("deepfellow.server.utils.login.is_interactive", return_value=True)
 def test_get_token_401_refresh_401_falls_back_to_login(
+    mock_interactive: mock.Mock,
     mock_get: mock.Mock,
     mock_read: mock.Mock,
     mock_refresh: mock.Mock,
@@ -324,6 +352,32 @@ def test_get_token_401_refresh_401_falls_back_to_login(
     assert result == "dfuser_fresh"
     assert mock_refresh.call_count == 1
     assert mock_login.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.login.get_token_from_login")
+@mock.patch("deepfellow.server.utils.login.try_refresh_token", return_value=None)
+@mock.patch("deepfellow.server.utils.login.read_env_file", return_value={"DF_USER_TOKEN": "dfuser_expired"})
+@mock.patch("deepfellow.server.utils.login.httpx.get")
+@mock.patch("deepfellow.server.utils.login.is_interactive", return_value=False)
+def test_get_token_refresh_fails_non_interactive_exits_without_login(
+    mock_interactive: mock.Mock,
+    mock_get: mock.Mock,
+    mock_read: mock.Mock,
+    mock_refresh: mock.Mock,
+    mock_login: mock.Mock,
+    tmp_path: Path,
+):
+    secrets_file = tmp_path / "secrets"
+    secrets_file.touch()
+    mock_response = mock.Mock()
+    mock_response.status_code = 401
+    mock_get.return_value = mock_response
+
+    with pytest.raises(typer.Exit):
+        get_token(secrets_file, SERVER)
+
+    assert mock_refresh.call_count == 1
+    assert mock_login.call_count == 0
 
 
 @mock.patch("deepfellow.server.utils.login.save_env_file")
