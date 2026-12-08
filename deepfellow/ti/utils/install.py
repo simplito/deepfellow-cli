@@ -22,7 +22,7 @@ from deepfellow.common.defaults import (
     TI_WORKFLOWS_VOLUME,
 )
 from deepfellow.common.docker import ca_trust_volume, ensure_network, save_compose_file, write_ca_trust_bundle
-from deepfellow.common.echo import echo, is_interactive
+from deepfellow.common.echo import Echo, echo, is_interactive
 from deepfellow.common.exceptions import DockerNetworkError, InstallError, reraise_if_debug
 from deepfellow.common.generate import generate_password
 from deepfellow.common.install import ensure_directory
@@ -135,11 +135,12 @@ def read_existing_env(directory: Path) -> dict[str, str]:
     return {key: value.replace("$$", "$") for key, value in read_env_file(env_file).items()}
 
 
-def read_installed_env(directory: Path) -> dict[str, str]:
+def read_installed_env(directory: Path, console: Echo | None = None) -> dict[str, str]:
     """Read the .env of an existing installation, exiting when there is none or it cannot be read.
 
     Args:
         directory: Install directory.
+        console: Console to print the error to; `echo` when not given.
 
     Returns:
         The parsed .env.
@@ -147,14 +148,15 @@ def read_installed_env(directory: Path) -> dict[str, str]:
     Raises:
         typer.Exit: When the .env is missing, empty or unreadable.
     """
+    console = console or echo
     env_file = directory / ".env"
     try:
         env = read_existing_env(directory)
     except (OSError, UnicodeDecodeError) as exc:
-        echo.error(f"Cannot read {env_file}: {exc}")
+        console.error(f"Cannot read {env_file}: {exc}")
         reraise_if_debug(exc)
     if not env:
-        echo.error(f"No settings in {env_file}. Run 'ti install' first.")
+        console.error(f"No settings in {env_file}. Run 'ti install' first.")
         raise typer.Exit(1)
     return env
 

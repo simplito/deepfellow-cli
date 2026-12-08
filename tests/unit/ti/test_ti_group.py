@@ -24,6 +24,9 @@ runner = CliRunner()
         ["connect"],
         ["env", "info"],
         ["env", "set", "LOG_LEVEL", "INFO"],
+        ["workflows", "list"],
+        ["workflows", "show", "my-guard"],
+        ["workflows", "remove", "my-guard", "--force"],
     ],
 )
 def test_ti_command_without_installation_explains_how_to_install(command: list[str], tmp_path: Path) -> None:
@@ -51,6 +54,7 @@ def test_ti_help_lists_all_commands() -> None:
         "connect",
         "disconnect",
         "env",
+        "workflows",
     ):
         assert name in result.output
 
@@ -92,3 +96,11 @@ def test_main_help_lists_ti_group() -> None:
 
     assert result.exit_code == 0
     assert "ti " in result.output
+
+
+def test_ti_workflows_help_lists_all_commands() -> None:
+    result = runner.invoke(app, ["ti", "workflows", "--help"])
+
+    assert result.exit_code == 0
+    for name in ("list", "show", "add", "update", "remove"):
+        assert name in result.output
