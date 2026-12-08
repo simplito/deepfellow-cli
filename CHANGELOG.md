@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `ti workflows` lists, shows, adds, updates and removes DeepFellow Threat Intelligence workflows, using the API keys from the `ti install` `.env`; `remove` asks first and needs `--force` when non-interactive (`--yes` doesn't answer it)
 - `ti connect` connects DeepFellow Server to DeepFellow Threat Intelligence: it saves the TI address, API key and the input and output workflows in the Server config and turns on the TI guards. `--input-workflow` and `--output-workflow` pick the workflows; `--ti-url` sets the address when the Server does not reach TI on the shared Docker network; without it, the command warns when no Server container is on that network. It also warns that the Server blocks the requests the TI guards check while TI is down, unless `ti_fail_open` is `"true"`; `ti stop`, `ti uninstall` and `ti prune` repeat this warning
 - `ti disconnect` turns off the TI guards, the file guard too, and removes the TI settings from the Server config
+- End-to-end test of `server update` moving a MongoDB install to PostgreSQL on real Docker (`just test-e2e`), run before each release (`RELEASE.md`)
 
 ### Changed
 

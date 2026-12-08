@@ -4,7 +4,7 @@
 
 Releases go through a Merge Request to `main`. The tag is pushed **after** the MR is merged, not before.
 
-The tag goes on the merge commit of the release MR, by its SHA. If anything reached `main` after the release branch was created, do not merge: stop the release and decide the next step (step 5).
+The tag goes on the merge commit of the release MR, by its SHA. If anything reached `main` after the release branch was created, do not merge: stop the release and decide the next step (step 6).
 
 ## Steps
 
@@ -22,20 +22,26 @@ The tag goes on the merge commit of the release MR, by its SHA. If anything reac
    git commit -am "Release 0.9.0"
    git push origin release/0.9.0
    ```
-5. Open an MR targeting `main` and get it reviewed and merged via the GitLab UI.
+5. While the CLI moves installs from MongoDB to PostgreSQL, run the end-to-end migration test against the Server image this release ships with (or its release candidate):
+   ```bash
+   git fetch --tags
+   DF_E2E_MIGRATION_TARGET_IMAGE=hub.simplito.com/deepfellow/deepfellow-server:<tag> just test tests/e2e/server
+   ```
+   It needs a running Docker daemon. Go on with the release only if the tests pass: a skipped test counts as not run, so read the skip reasons in the summary (`-ra`), fix the cause and run it again.
+6. Open an MR targeting `main` and get it reviewed and merged via the GitLab UI.
 
    Before merging, check that nothing reached `main` after the release branch was created: the MR must not say the source branch is behind the target branch. Otherwise the merge commit, and so the tag, would ship those commits without the release MR pipeline and outside the release's changelog section. If something did, do not merge: stop the release and decide the next step.
 
    - Recreate the release branch from `main`: it brings those changes into the release and its changelog.
    - Or wait, if the release should not carry those changes.
-6. After the MR is merged, tag its merge commit by its SHA. Do not `git pull` and tag the tip of `main`: it also includes anything merged after the release MR.
+7. After the MR is merged, tag its merge commit by its SHA. Do not `git pull` and tag the tip of `main`: it also includes anything merged after the release MR.
    ```bash
    glab mr view <IID> -F json | jq -r .merge_commit_sha
    git fetch origin
    git tag v0.9.0 <merge_commit_sha>
    git push origin v0.9.0
    ```
-   `<IID>` is the number of the release MR from step 5.
+   `<IID>` is the number of the release MR from step 6.
 
 CI picks up the tag and automatically pushes to [github.com/simplito/deepfellow-cli](https://github.com/simplito/deepfellow-cli).
 
