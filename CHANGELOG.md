@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Server commands in `--non-interactive` mode without a valid login say how to log in with `server login` instead of asking for a value in args
 
+### Fixed
+
+- `server update` that moves an install older than 0.42 to PostgreSQL keeps 0.42, the last version that runs on MongoDB, for `server database rollback`, and goes back to 0.42 when the move fails after it prepared the MongoDB data; the older version misreads that data
+
 ## [0.42.0] - 2026-12-02
 
 ### Added

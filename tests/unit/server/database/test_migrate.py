@@ -721,6 +721,20 @@ def test_preflight_with_previous_image_says_how_to_recover_from_a_hard_stop(
 @mock.patch(f"{MODULE}.shutil.disk_usage", return_value=Mock(free=2000))
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
+def test_preflight_with_previous_image_older_than_0_42_keeps_0_42_for_rollback(
+    mock_echo: Mock, mock_data_size: Mock, mock_disk_usage: Mock, tmp_path: Path
+) -> None:
+    preflight(tmp_path, tmp_path, previous_image="deepfellow-server:v0.40.0")
+
+    summary = mock_echo.info.call_args.args[0]
+    assert "The previous version (deepfellow-server:v0.40.0) misreads the MongoDB data" in summary
+    assert "so deepfellow-server:v0.42.0, the last version that runs on MongoDB, and the MongoDB data" in summary
+    assert f"DF_SERVER_IMAGE=deepfellow-server:v0.42.0 in {(tmp_path / '.env').as_posix()}" in summary
+
+
+@mock.patch(f"{MODULE}.shutil.disk_usage", return_value=Mock(free=2000))
+@mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
+@mock.patch(f"{MODULE}.echo")
 def test_preflight_without_previous_image_gives_no_recovery_advice(
     mock_echo: Mock, mock_data_size: Mock, mock_disk_usage: Mock, tmp_path: Path
 ) -> None:
@@ -875,6 +889,63 @@ def test_run_migration_failed_restore_tells_to_pin_the_previous_image(
 
     assert "DF_SERVER_IMAGE=deepfellow-server:1.0.0" in docker_steps["echo"].info.call_args.args[0]
     assert docker_steps["start_server"].call_count == 0
+
+
+def test_run_migration_from_a_release_older_than_0_42_records_0_42_for_rollback(
+    docker_steps: dict[str, Mock], mongo_install: Path, tmp_path: Path
+) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:v0.40.0"}, quiet=True)
+
+    run_migration(
+        mongo_install,
+        MigrationOptions(snapshot_dir=tmp_path / "snapshots"),
+        prepare=True,
+        new_image="deepfellow-server:v0.43.0",
+        pull=False,
+        finish=Mock(),
+    )
+
+    assert read_env_file(mongo_install / MONGO_ROLLBACK_ENV)["DF_SERVER_IMAGE"] == "deepfellow-server:v0.42.0"
+
+
+def test_run_migration_failure_after_prepare_source_pins_0_42_instead_of_an_older_release(
+    docker_steps: dict[str, Mock], mongo_install: Path, tmp_path: Path
+) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:v0.40.0"}, quiet=True)
+    docker_steps["run_cutover"].side_effect = MigrationStepError("cutover", 2)
+
+    with pytest.raises(typer.Exit):
+        run_migration(
+            mongo_install,
+            MigrationOptions(snapshot_dir=tmp_path / "snapshots"),
+            prepare=True,
+            new_image="deepfellow-server:v0.43.0",
+            pull=False,
+            finish=Mock(),
+        )
+
+    env = read_env_file(mongo_install / ".env")
+    assert env["DF_SERVER_IMAGE"] == "deepfellow-server:v0.42.0"
+    assert env["DF_DB_BACKEND"] == "mongo"
+
+
+@mock.patch(f"{MODULE}.run", side_effect=MigrationError("pull failed"))
+def test_run_migration_failure_before_prepare_source_pins_the_older_release_again(
+    mock_run: Mock, docker_steps: dict[str, Mock], mongo_install: Path, tmp_path: Path
+) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:v0.40.0"}, quiet=True)
+
+    with pytest.raises(typer.Exit):
+        run_migration(
+            mongo_install,
+            MigrationOptions(snapshot_dir=tmp_path / "snapshots"),
+            prepare=True,
+            new_image="deepfellow-server:v0.43.0",
+            pull=True,
+            finish=Mock(),
+        )
+
+    assert read_env_file(mongo_install / ".env")["DF_SERVER_IMAGE"] == "deepfellow-server:v0.40.0"
 
 
 def test_run_migration_failed_finish_leaves_install_on_postgres(
