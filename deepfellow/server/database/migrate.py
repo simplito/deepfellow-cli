@@ -48,6 +48,7 @@ from deepfellow.server.utils.postgres_migration import (
     local_database_services,
     mark_postgres_written,
     mongo_data_size,
+    mongo_rollback_image,
     postgres_may_hold_data,
     pre_migration_image,
     prepare_source,
@@ -175,16 +176,21 @@ def preflight(directory: Path, snapshot_dir: Path, previous_image: str = "") -> 
             what the snapshot and its check need (`SNAPSHOT_SPACE_FACTOR` times the data).
     """
     space = snapshot_space(directory, snapshot_dir)
-    kept = (
-        f"The previous version ({previous_image}) and the MongoDB data are kept"
-        if previous_image
-        else "The MongoDB data is kept"
-    )
+    rollback_image = mongo_rollback_image(previous_image)
+    if not previous_image:
+        kept = "The MongoDB data is kept"
+    elif rollback_image == previous_image:
+        kept = f"The previous version ({previous_image}) and the MongoDB data are kept"
+    else:
+        kept = (
+            f"The previous version ({previous_image}) misreads the MongoDB data once the migration prepares it, "
+            f"so {rollback_image}, the last version that runs on MongoDB, and the MongoDB data are kept"
+        )
     # Shown before the long migration: a hard stop (power loss, kill -9) skips taking back the new image pin.
     recovery = (
         "\n  If the migration is cut off before it can undo its steps (power loss, kill -9), DeepFellow Server "
         "won't start until `deepfellow server update` runs again; to go back without migrating instead, set "
-        f"DF_SERVER_IMAGE={previous_image} in {(directory / '.env').as_posix()} while it has DF_DB_BACKEND=mongo."
+        f"DF_SERVER_IMAGE={rollback_image} in {(directory / '.env').as_posix()} while it has DF_DB_BACKEND=mongo."
         if previous_image
         else ""
     )
@@ -439,7 +445,7 @@ class _Migration:
         # While `mongo` is still a service of the install, so Compose knows it.
         if DB_BACKEND_MONGO in local_database_services(self.directory):
             remove_service_container(self.directory, DB_BACKEND_MONGO)
-        switch_to_postgres_only(self.directory, self.previous_image, self._snapshot())
+        switch_to_postgres_only(self.directory, mongo_rollback_image(self.previous_image), self._snapshot())
 
     def _snapshot(self) -> Path:
         if self.archive is None:
@@ -537,14 +543,15 @@ class _Migration:
         """
         if self.added_local_postgres:
             remove_service_container(self.directory, DB_BACKEND_POSTGRES)
+        previous_image = mongo_rollback_image(self.previous_image) if self.source_prepared else self.previous_image
         try:
             if self.image_pinned:
-                save_env_file(self.directory / ".env", {"DF_SERVER_IMAGE": self.previous_image}, quiet=True)
+                save_env_file(self.directory / ".env", {"DF_SERVER_IMAGE": previous_image}, quiet=True)
                 forget_image_pin(self.directory)
             remove_postgres(self.directory)
         except OSError as exc:
             echo.error(f"The install couldn't be switched back to MongoDB only: {exc}")
-            image = f"set DF_SERVER_IMAGE={self.previous_image} and " if self.image_pinned else ""
+            image = f"set DF_SERVER_IMAGE={previous_image} and " if self.image_pinned else ""
             echo.info(
                 "MongoDB's data is unchanged. Fix the cause, then remove the `postgres` service and the DF_POSTGRES_* "
                 f"variables from {(self.directory / 'compose.yaml').as_posix()}, {image}set DF_DB_BACKEND=mongo in "

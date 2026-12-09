@@ -44,6 +44,7 @@ from deepfellow.server.utils.postgres_migration import (
     kept_database_volumes,
     mark_postgres_written,
     mongo_data_size,
+    mongo_rollback_image,
     postgres_may_hold_data,
     pre_migration_image,
     prepare_source,
@@ -1195,6 +1196,25 @@ def test_switch_to_postgres_only_records_previous_image_and_snapshot_for_rollbac
     assert previous_server_image(mongo_install) == "deepfellow-server:1.0.0"
     assert recorded_snapshot(mongo_install) == archive
     assert "DF_SERVER_IMAGE" not in read_env_file(mongo_install / ".env")
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ("hub.example.com/df/deepfellow-server:v0.40.0", "hub.example.com/df/deepfellow-server:v0.42.0"),
+        ("registry:5000/deepfellow-server:0.41.3", "registry:5000/deepfellow-server:v0.42.0"),
+        ("deepfellow-server:v0.39.0@sha256:abc", "deepfellow-server:v0.42.0"),
+        ("deepfellow-server:v0.42.1", "deepfellow-server:v0.42.1"),
+        ("deepfellow-server:v0.43.0", "deepfellow-server:v0.43.0"),
+        ("deepfellow-server:latest", "deepfellow-server:latest"),
+        ("deepfellow-server", "deepfellow-server"),
+        ("", ""),
+    ],
+)
+def test_mongo_rollback_image_replaces_a_release_older_than_0_42(image: str, expected: str) -> None:
+    result = mongo_rollback_image(image)
+
+    assert result == expected
 
 
 def test_previous_image_and_snapshot_are_none_without_rollback_file(mongo_install: Path) -> None:

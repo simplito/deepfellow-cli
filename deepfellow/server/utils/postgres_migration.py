@@ -64,6 +64,7 @@ from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import DockerNetworkError
 from deepfellow.common.files import write_file_atomically
 from deepfellow.common.generate import generate_password
+from deepfellow.common.registry import image_tag, split_release_tag
 from deepfellow.common.system import run, run_teed
 from deepfellow.server.utils.configure import configure_postgres
 
@@ -71,6 +72,9 @@ SERVER_PYTHON = "./.venv/bin/python"
 SNAPSHOT_MOUNT = "/snapshots"
 SNAPSHOT_MARKER_SUFFIX = ".verified.json"
 SNAPSHOT_REPORT_SUFFIX = ".report.txt"
+# The last DeepFellow Server release that runs on MongoDB, which a rollback runs (see `mongo_rollback_image()`).
+LAST_MONGO_SERVER_VERSION = (0, 42)
+LAST_MONGO_SERVER_TAG = "v0.42.0"
 # Kept with the MongoDB settings in `mongo-rollback.env`: the image a rollback pins again, and the snapshot.
 PREVIOUS_IMAGE_KEY = "DF_SERVER_IMAGE"
 SNAPSHOT_KEY = "DF_MONGO_SNAPSHOT"
@@ -192,6 +196,25 @@ def recorded_snapshot(directory: Path) -> Path | None:
 def server_image(directory: Path) -> str:
     """Return the server image the install's `.env` pins (`DF_SERVER_IMAGE`), or `""`."""
     return read_env_file(directory / ".env").get("DF_SERVER_IMAGE", "")
+
+
+def mongo_rollback_image(image: str) -> str:
+    """Return the server image that runs on the MongoDB data once `prepare-source` changed it.
+
+    `prepare-source` applies MongoDB migrations that a release older than 0.42 doesn't know and misreads
+    (`m038` inverts `require_approval`), so such a release is replaced with 0.42, the last release on
+    MongoDB, which applies any migration it still lacks at startup. An image without a release tag
+    (`latest`, a local build) is kept: its version can't be told.
+
+    Returns:
+        `image`, or the same image repository with the `LAST_MONGO_SERVER_TAG` tag.
+    """
+    tag = image_tag(image)
+    release = split_release_tag(tag) if tag else None
+    if release is None or release[0][:2] >= LAST_MONGO_SERVER_VERSION:
+        return image
+    repository = image.partition("@")[0].rpartition(":")[0]
+    return f"{repository}:{LAST_MONGO_SERVER_TAG}"
 
 
 def record_image_pin(directory: Path, replaced_image: str, new_image: str) -> None:
