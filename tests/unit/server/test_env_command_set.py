@@ -12,7 +12,7 @@ import pytest
 import typer
 
 from deepfellow.common.state import state
-from deepfellow.server.env_command.set import _dynamic_field_name, _resolved_env_name, set
+from deepfellow.server.env_command.set import _container_rootcert_path, _dynamic_field_name, _resolved_env_name, set
 
 
 @pytest.fixture
@@ -735,3 +735,131 @@ def test_set_blocks_rabbitmq_url_even_with_local_rabbitmq(
 
     assert mock_env_set.call_count == 0
     assert mock_echo.error.call_count == 1
+
+
+@pytest.fixture
+def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The server storage directory as `~/.deepfellow/server/storage`, with `~` in `tmp_path`."""
+    monkeypatch.setenv("HOME", tmp_path.as_posix())
+    storage = tmp_path / ".deepfellow" / "server" / "storage"
+    (storage / "certs").mkdir(parents=True)
+    (storage / "certs" / "ca.pem").write_text("CA")
+    monkeypatch.setattr("deepfellow.server.env_command.set.DF_SERVER_STORAGE_DIRECTORY", storage)
+    return storage
+
+
+@pytest.mark.parametrize("value", ["", "system", "/app/storage/certs/ca.pem"])
+@mock.patch("deepfellow.server.env_command.set.echo")
+def test_container_rootcert_path_keeps_value_the_container_sees(mock_echo: Mock, storage: Path, value: str) -> None:
+    result = _container_rootcert_path(value)
+
+    assert result == value
+    assert mock_echo.info.call_count == 0
+    assert mock_echo.warning.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "value", ["~/.deepfellow/server/storage/certs/ca.pem", "{storage}/certs/ca.pem", "{storage}/certs/../certs/ca.pem"]
+)
+@mock.patch("deepfellow.server.env_command.set.echo")
+def test_container_rootcert_path_translates_file_in_storage(mock_echo: Mock, storage: Path, value: str) -> None:
+    result = _container_rootcert_path(value.format(storage=storage))
+
+    assert result == "/app/storage/certs/ca.pem"
+    assert mock_echo.info.call_count == 1
+    assert "/app/storage/certs/ca.pem" in mock_echo.info.call_args.args[0]
+
+
+@mock.patch("deepfellow.server.env_command.set.echo")
+def test_container_rootcert_path_translates_relative_path(
+    mock_echo: Mock, storage: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(storage / "certs")
+
+    result = _container_rootcert_path("ca.pem")
+
+    assert result == "/app/storage/certs/ca.pem"
+
+
+@pytest.mark.parametrize("value", ["/app/storage/missing.pem", "{storage}/missing.pem"])
+def test_container_rootcert_path_rejects_missing_file_in_storage(storage: Path, value: str) -> None:
+    with pytest.raises(typer.BadParameter, match=r"missing\.pem is not a file"):
+        _container_rootcert_path(value.format(storage=storage))
+
+
+def test_container_rootcert_path_rejects_file_outside_storage(storage: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "ca.pem"
+    outside.write_text("CA")
+
+    with pytest.raises(typer.BadParameter, match="copy it to"):
+        _container_rootcert_path(outside.as_posix())
+
+
+@pytest.mark.parametrize("value", ["/app/storage/link.pem", "{storage}/link.pem"])
+def test_container_rootcert_path_rejects_symlink_out_of_storage(storage: Path, tmp_path: Path, value: str) -> None:
+    outside = tmp_path / "ca.pem"
+    outside.write_text("CA")
+    (storage / "link.pem").symlink_to(outside)
+
+    with pytest.raises(typer.BadParameter, match="copy it to"):
+        _container_rootcert_path(value.format(storage=storage))
+
+
+@mock.patch("deepfellow.server.env_command.set.echo")
+def test_container_rootcert_path_warns_about_path_only_in_container(mock_echo: Mock, storage: Path) -> None:
+    result = _container_rootcert_path("/opt/certs/ca.pem")
+
+    assert result == "/opt/certs/ca.pem"
+    assert mock_echo.warning.call_count == 1
+    assert "inside its container" in mock_echo.warning.call_args.args[0]
+
+
+@mock.patch("deepfellow.server.env_command.set.is_service_running", return_value=False)
+@mock.patch("deepfellow.server.env_command.set._dynamic_field_name", return_value=None)
+@mock.patch("deepfellow.server.env_command.set.echo")
+@mock.patch("deepfellow.server.env_command.set.env_set")
+@mock.patch("deepfellow.server.env_command.set.assert_docker")
+@mock.patch("deepfellow.server.env_command.set.check_server_directory")
+def test_set_writes_postgres_rootcert_as_container_path(
+    mock_check: Mock,
+    mock_assert_docker: Mock,
+    mock_env_set: Mock,
+    mock_echo: Mock,
+    mock_dynamic_field_name: Mock,
+    mock_is_service_running: Mock,
+    directory: Path,
+    storage: Path,
+) -> None:
+    value = (storage / "certs" / "ca.pem").as_posix()
+
+    set(directory=directory, env_name="POSTGRES_SSLROOTCERT", env_value=value, df_prefix=True, no_restart=True)
+
+    assert mock_env_set.call_count == 1
+    assert mock_env_set.call_args == mock.call(
+        directory / ".env", "POSTGRES_SSLROOTCERT", "/app/storage/certs/ca.pem", True
+    )
+
+
+@mock.patch("deepfellow.server.env_command.set._dynamic_field_name")
+@mock.patch("deepfellow.server.env_command.set.env_set")
+@mock.patch("deepfellow.server.env_command.set.assert_docker")
+@mock.patch("deepfellow.server.env_command.set.check_server_directory")
+def test_set_rejects_missing_postgres_rootcert_before_writing(
+    mock_check: Mock,
+    mock_assert_docker: Mock,
+    mock_env_set: Mock,
+    mock_dynamic_field_name: Mock,
+    directory: Path,
+    storage: Path,
+) -> None:
+    with pytest.raises(typer.BadParameter):
+        set(
+            directory=directory,
+            env_name="DF_POSTGRES_SSLROOTCERT",
+            env_value="/app/storage/missing.pem",
+            df_prefix=True,
+            no_restart=True,
+        )
+
+    assert mock_dynamic_field_name.call_count == 0
+    assert mock_env_set.call_count == 0

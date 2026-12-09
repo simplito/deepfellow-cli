@@ -3,13 +3,14 @@
 
 """server env set command."""
 
-from pathlib import Path
+import posixpath
+from pathlib import Path, PurePosixPath
 
 import httpx
 import typer
 
 from deepfellow.common.config import dict_to_env, read_env_file, read_env_file_to_dict
-from deepfellow.common.defaults import DOCKER_COMPOSE_CONFIG_FILENAME, NightshiftModeChoice
+from deepfellow.common.defaults import DF_SERVER_STORAGE_DIRECTORY, DOCKER_COMPOSE_CONFIG_FILENAME, NightshiftModeChoice
 from deepfellow.common.docker import is_service_running, load_compose_file, local_url
 from deepfellow.common.echo import echo
 from deepfellow.common.env import env_get, env_set
@@ -29,6 +30,62 @@ _NIGHTSHIFT_SCHEDULE_KEYS = frozenset({"DF_NIGHTSHIFT_MODE", "DF_NIGHTSHIFT_STAR
 # Docker Compose rejects a host name here and the CLI builds its URLs from these, so they are validated
 # (and IPv6 bracketed) like `--bind-address` at install, instead of failing at the next restart.
 _BIND_ADDRESS_KEYS = frozenset({"DF_SERVER_BIND_ADDRESS", "DF_INTERNAL_BIND_ADDRESS"})
+# The server reads this file inside its container, which sees only its storage directory, at this path.
+_POSTGRES_ROOTCERT_KEY = "DF_POSTGRES_SSLROOTCERT"
+_SERVER_STORAGE_CONTAINER_DIR = PurePosixPath("/app/storage")
+
+
+def _container_rootcert_path(value: str) -> str:
+    """Return a `DF_POSTGRES_SSLROOTCERT` value as the path the server container sees.
+
+    A file in the server's storage directory, given by its path on this machine or inside the container,
+    becomes `/app/storage/...`. Empty and `system` are kept, and so is a path that is no file on this
+    machine, with a warning: it can only be one inside the container.
+
+    Raises:
+        typer.BadParameter: The file is missing from the storage directory, or it is outside it, where the
+            container can't see it.
+    """
+    if value in ("", "system"):
+        return value
+    storage = DF_SERVER_STORAGE_DIRECTORY.resolve()
+    container_path = PurePosixPath(posixpath.normpath(value))
+    if container_path.is_relative_to(_SERVER_STORAGE_CONTAINER_DIR):
+        host_path = (storage / container_path.relative_to(_SERVER_STORAGE_CONTAINER_DIR)).resolve()
+    else:
+        host_path = Path(value).expanduser().resolve()
+    if not host_path.is_relative_to(storage):
+        if host_path.is_file():
+            raise typer.BadParameter(
+                f"The server can't see {host_path.as_posix()} from its container - copy it to "
+                f"{storage.as_posix()} and set the path of the copy, or use `system` for the CA certificates "
+                "of the server image."
+            )
+        echo.warning(
+            f"{value} is no file on this machine, so the server must find it at this path inside its container."
+        )
+        return value
+    if not host_path.is_file():
+        raise typer.BadParameter(
+            f"{host_path.as_posix()} is not a file - put the CA certificate in {storage.as_posix()} first."
+        )
+    resolved = (_SERVER_STORAGE_CONTAINER_DIR / host_path.relative_to(storage)).as_posix()
+    if resolved != value:
+        echo.info(f"The server reads it inside its container, so {_POSTGRES_ROOTCERT_KEY} is set to {resolved}.")
+    return resolved
+
+
+def _validated_value(name: str, value: str) -> str:
+    """Return `value` as it is written to `.env` for `name`.
+
+    Raises:
+        typer.BadParameter: `value` is invalid for `name`.
+    """
+    if name in _BIND_ADDRESS_KEYS:
+        return validate_bind_address(value) or ""
+    if name == _POSTGRES_ROOTCERT_KEY:
+        return _container_rootcert_path(value)
+    return value
 
 
 def _retarget_stored_server_url(directory: Path, old_bind_address: str | None, new_bind_address: str) -> None:
@@ -178,8 +235,7 @@ def set(
     assert_docker()
 
     resolved_name = _resolved_env_name(env_name, df_prefix)
-    if resolved_name in _BIND_ADDRESS_KEYS:
-        env_value = validate_bind_address(env_value) or ""
+    env_value = _validated_value(resolved_name, env_value)
     if resolved_name in _NIGHTSHIFT_SCHEDULE_KEYS:
         _set_nightshift_schedule_key(directory, resolved_name, env_value)
         return
