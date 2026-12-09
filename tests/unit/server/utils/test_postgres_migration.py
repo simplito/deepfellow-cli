@@ -28,6 +28,7 @@ from deepfellow.server.utils.postgres_migration import (
     _wait_for_mongo,
     _wait_for_postgres,
     add_postgres,
+    add_postgres_tls_envs,
     assert_image_supports_migration,
     assert_mongo_volume_kept,
     assert_rollback_possible,
@@ -882,6 +883,173 @@ def test_record_legacy_db_backend_skips_missing_nightshift(mongo_install: Path) 
     assert "DF_DB_BACKEND=${DF_DB_BACKEND}" in database_envs(mongo_install, "server")
 
 
+POSTGRES_TLS_ENVS = [
+    "DF_POSTGRES_SSLMODE=${DF_POSTGRES_SSLMODE:-}",
+    "DF_POSTGRES_SSLROOTCERT=${DF_POSTGRES_SSLROOTCERT:-}",
+]
+
+
+def make_pre_tls_postgres_install(directory: Path) -> None:
+    """Turn the `mongo_install` fixture into an install on PostgreSQL that doesn't pass its TLS settings yet."""
+    save_env_file(directory / ".env", {"DF_DB_BACKEND": "postgres", **LOCAL_POSTGRES_ENV}, quiet=True)
+    compose = load_compose_file(directory / "compose.yaml")
+    for service in ("server", "nightshift"):
+        compose["services"][service]["environment"] = [
+            "DF_LOG_LEVEL=${DF_LOG_LEVEL}",
+            "DF_DB_BACKEND=${DF_DB_BACKEND}",
+            "DF_POSTGRES_URL=${DF_POSTGRES_URL}",
+            "DF_POSTGRES_USER=${DF_POSTGRES_USER}",
+            "DF_POSTGRES_PASSWORD=${DF_POSTGRES_PASSWORD}",
+            "DF_POSTGRES_DB=${DF_POSTGRES_DB}",
+        ]
+    save_compose_file(compose, directory / "compose.yaml", quiet=True)
+
+
+def test_add_postgres_tls_envs_passes_them_to_server_and_nightshift(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+
+    pending = add_postgres_tls_envs(mongo_install)
+
+    assert pending is False
+    for service in ("server", "nightshift"):
+        environment = load_compose_file(mongo_install / "compose.yaml")["services"][service]["environment"]
+        assert environment[-2:] == POSTGRES_TLS_ENVS
+
+
+def test_add_postgres_tls_envs_changes_nothing_the_second_time(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    add_postgres_tls_envs(mongo_install)
+    compose_before = (mongo_install / "compose.yaml").read_text()
+
+    pending = add_postgres_tls_envs(mongo_install)
+
+    assert pending is False
+    assert (mongo_install / "compose.yaml").read_text() == compose_before
+
+
+@pytest.mark.parametrize("key", ["DF_POSTGRES_SSLMODE", "DF_POSTGRES_SSLROOTCERT"])
+def test_add_postgres_tls_envs_reports_a_setting_that_needs_a_restart(mongo_install: Path, key: str) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    save_env_file(mongo_install / ".env", {key: "verify-full"}, quiet=True)
+
+    pending = add_postgres_tls_envs(mongo_install)
+
+    assert pending is True
+
+
+def test_add_postgres_tls_envs_ignores_empty_settings(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    save_env_file(mongo_install / ".env", {"DF_POSTGRES_SSLMODE": "", "DF_POSTGRES_SSLROOTCERT": ""}, quiet=True)
+
+    pending = add_postgres_tls_envs(mongo_install)
+
+    assert pending is False
+
+
+def test_add_postgres_tls_envs_keeps_a_value_set_by_hand(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    compose = load_compose_file(mongo_install / "compose.yaml")
+    compose["services"]["server"]["environment"].append("DF_POSTGRES_SSLMODE=verify-full")
+    save_compose_file(compose, mongo_install / "compose.yaml", quiet=True)
+
+    add_postgres_tls_envs(mongo_install)
+
+    environment = load_compose_file(mongo_install / "compose.yaml")["services"]["server"]["environment"]
+    assert environment[-2:] == ["DF_POSTGRES_SSLMODE=verify-full", POSTGRES_TLS_ENVS[1]]
+
+
+def test_add_postgres_tls_envs_skips_missing_nightshift(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    compose = load_compose_file(mongo_install / "compose.yaml")
+    del compose["services"]["nightshift"]
+    save_compose_file(compose, mongo_install / "compose.yaml", quiet=True)
+
+    add_postgres_tls_envs(mongo_install)
+
+    services = load_compose_file(mongo_install / "compose.yaml")["services"]
+    assert "nightshift" not in services
+    assert services["server"]["environment"][-2:] == POSTGRES_TLS_ENVS
+
+
+def test_add_postgres_tls_envs_fills_an_empty_environment(mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    compose = load_compose_file(mongo_install / "compose.yaml")
+    compose["services"]["nightshift"]["environment"] = None
+    save_compose_file(compose, mongo_install / "compose.yaml", quiet=True)
+
+    add_postgres_tls_envs(mongo_install)
+
+    services = load_compose_file(mongo_install / "compose.yaml")["services"]
+    assert services["nightshift"]["environment"] == POSTGRES_TLS_ENVS
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.echo")
+def test_add_postgres_tls_envs_warns_about_environment_mapping(mock_echo: Mock, mongo_install: Path) -> None:
+    make_pre_tls_postgres_install(mongo_install)
+    compose = load_compose_file(mongo_install / "compose.yaml")
+    compose["services"]["nightshift"]["environment"] = {"DF_POSTGRES_SSLMODE": "verify-full"}
+    save_compose_file(compose, mongo_install / "compose.yaml", quiet=True)
+
+    add_postgres_tls_envs(mongo_install)
+
+    services = load_compose_file(mongo_install / "compose.yaml")["services"]
+    assert services["nightshift"]["environment"] == {"DF_POSTGRES_SSLMODE": "verify-full"}
+    assert services["server"]["environment"][-2:] == POSTGRES_TLS_ENVS
+    assert mock_echo.warning.call_count == 1
+    assert "'nightshift'" in mock_echo.warning.call_args.args[0]
+    assert "add DF_POSTGRES_SSLROOTCERT to it by hand" in mock_echo.warning.call_args.args[0]
+
+
+def test_add_postgres_tls_envs_skips_mongo_install(mongo_install: Path) -> None:
+    save_env_file(mongo_install / ".env", {"DF_POSTGRES_SSLMODE": "verify-full"}, quiet=True)
+    compose_before = (mongo_install / "compose.yaml").read_text()
+
+    pending = add_postgres_tls_envs(mongo_install)
+
+    assert pending is False
+    assert (mongo_install / "compose.yaml").read_text() == compose_before
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_add_postgres_passes_tls_settings_to_server_and_nightshift(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    add_postgres(mongo_install)
+
+    for service in ("server", "nightshift"):
+        assert database_envs(mongo_install, service)[-2:] == POSTGRES_TLS_ENVS
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_remove_postgres_keeps_tls_settings_for_a_retried_migration(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    save_env_file(mongo_install / ".env", {"DF_POSTGRES_SSLMODE": "verify-full"}, quiet=True)
+    add_postgres(mongo_install)
+
+    remove_postgres(mongo_install)
+
+    assert read_env_file(mongo_install / ".env")["DF_POSTGRES_SSLMODE"] == "verify-full"
+    assert "DF_POSTGRES_SSLMODE" not in read_env_file(mongo_install / POSTGRES_ROLLBACK_ENV)
+
+
+@MOCK_CONFIGURE_POSTGRES
+def test_switch_to_mongo_only_keeps_tls_settings_for_a_retried_migration(
+    mock_configure_postgres: Mock, mongo_install: Path
+) -> None:
+    tls_env = {"DF_POSTGRES_SSLMODE": "verify-full", "DF_POSTGRES_SSLROOTCERT": "/app/storage/postgres-ca.pem"}
+    save_env_file(mongo_install / ".env", tls_env, quiet=True)
+    add_postgres(mongo_install)
+    switch_to_postgres_only(mongo_install)
+
+    switch_to_mongo_only(mongo_install)
+
+    env = read_env_file(mongo_install / ".env")
+    assert {key: env[key] for key in tls_env} == tls_env
+    assert not set(tls_env) & set(read_env_file(mongo_install / POSTGRES_ROLLBACK_ENV))
+    assert not [env for env in database_envs(mongo_install, "server") if env.startswith("DF_POSTGRES_")]
+
+
 @mock.patch("deepfellow.server.utils.postgres_migration.Path.unlink", side_effect=PermissionError("denied"))
 @mock.patch("deepfellow.server.utils.postgres_migration.echo")
 def test_discard_snapshot_only_warns_when_files_cant_be_deleted(
@@ -1392,6 +1560,16 @@ def test_check_external_postgres_connects_from_server_container(mock_run_script:
     compile(command[2], "<check>", "exec")
     assert "asyncpg.connect" in command[2]
     assert "has_schema_privilege('public', 'CREATE')" in command[2]
+
+
+@mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")
+def test_check_external_postgres_connects_with_server_tls_settings(mock_run_script: Mock, mongo_install: Path) -> None:
+    check_external_postgres(mongo_install)
+
+    script = mock_run_script.call_args.args[2][2]
+    assert "return postgres_ssl(load_config())" in script
+    assert "except ImportError:\n        return None" in script
+    assert "ssl=tls()" in script
 
 
 @mock.patch("deepfellow.server.utils.postgres_migration.run_server_script")

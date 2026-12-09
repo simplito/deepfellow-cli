@@ -55,6 +55,19 @@ ENV_METADATA: dict[str, EnvMetadata] = {
     "DF_POSTGRES_USER": EnvMetadata(description="PostgreSQL username."),
     "DF_POSTGRES_PASSWORD": EnvMetadata(description="PostgreSQL password.", sensitive=True),
     "DF_POSTGRES_DB": EnvMetadata(description="PostgreSQL database name used by the server."),
+    "DF_POSTGRES_SSLMODE": EnvMetadata(
+        description=(
+            "TLS of the PostgreSQL connection, as libpq's sslmode: disable, prefer (unset), require, "
+            "verify-ca or verify-full."
+        )
+    ),
+    "DF_POSTGRES_SSLROOTCERT": EnvMetadata(
+        description=(
+            "CA certificate (PEM) the PostgreSQL server's certificate is checked against: a file in "
+            "~/.deepfellow/server/storage (`env set` writes its path in the container, /app/storage/...), "
+            "or `system` (verify-full only)."
+        )
+    ),
     "DF_LOG_LEVEL": EnvMetadata(description="Log level of the DeepFellow Server (e.g. INFO, DEBUG)."),
     "DF_PLUGINS_SETUP": EnvMetadata(
         description="JSON object with plugin configuration (e.g. df_anonymize_models, df_abuse_model).",

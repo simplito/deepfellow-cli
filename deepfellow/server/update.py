@@ -63,6 +63,7 @@ from deepfellow.server.utils.port_migration import migrate_port_bindings
 from deepfellow.server.utils.postgres_migration import (
     ImageSupport,
     MigrationError,
+    add_postgres_tls_envs,
     get_db_backend,
     image_support,
     pre_migration_image,
@@ -156,7 +157,9 @@ def _sync_pull_policy(directory: Path, local_image: bool) -> None:
         save_compose_file(compose, compose_file)
 
 
-def _warn_migrations_pending_restart(*, mongo_migrated: bool, ports_restricted: bool) -> None:
+def _warn_migrations_pending_restart(
+    *, mongo_migrated: bool, ports_restricted: bool, postgres_tls_pending: bool = False
+) -> None:
     """Warn about every migration `update` applied that only takes effect once the server restarts."""
     if mongo_migrated:
         echo.warning(
@@ -166,6 +169,11 @@ def _warn_migrations_pending_restart(*, mongo_migrated: bool, ports_restricted: 
         echo.warning(
             "MongoDB and other internal services stay published on all network interfaces until the "
             "server is restarted (`deepfellow server restart`)."
+        )
+    if postgres_tls_pending:
+        echo.warning(
+            "DeepFellow Server uses the PostgreSQL TLS settings (DF_POSTGRES_SSLMODE, DF_POSTGRES_SSLROOTCERT) "
+            "only once it is restarted (`deepfellow server restart`)."
         )
 
 
@@ -353,6 +361,8 @@ def _update_image(
     had_nightshift: bool,
     ports_restricted: bool,
     restart: bool | None = None,
+    *,
+    postgres_tls_pending: bool = False,
 ) -> None:
     """Pull and pin `image`, add Nightshift if asked to, and restart the server on it (`None`: ask first)."""
     _pull_and_pin_image(directory, image, current, local_image)
@@ -387,7 +397,11 @@ def _update_image(
         if nightshift_config is not None:
             added = "Nightshift and the local RabbitMQ were" if nightshift_config.docker_compose else "Nightshift was"
             echo.warning(f"{added} added but won't run until `deepfellow server start`.")
-        _warn_migrations_pending_restart(mongo_migrated=mongo_migrated, ports_restricted=ports_restricted)
+        _warn_migrations_pending_restart(
+            mongo_migrated=mongo_migrated,
+            ports_restricted=ports_restricted,
+            postgres_tls_pending=postgres_tls_pending,
+        )
 
     if not has_nightshift:
         warn_nightshift_declined()
@@ -492,6 +506,7 @@ def update_server(
     _sync_pull_policy(directory, local_image)
     ports_restricted = migrate_port_bindings(directory)
     record_legacy_db_backend(directory)
+    postgres_tls_pending = add_postgres_tls_envs(directory)
     # Also when the image is up to date: the bundle's public CAs come from this CLI, and the CA may have changed
     server_service = load_compose_file(directory / DOCKER_COMPOSE_CONFIG_FILENAME)["services"].get("server", {})
     refresh_ca_trust_bundle(directory, server_service)
@@ -507,13 +522,22 @@ def update_server(
         and not local_image
         and nightshift_config is None
         and not ports_restricted
+        and not postgres_tls_pending
         and _report_if_up_to_date(directory, image, current, had_nightshift)
     )
     if not up_to_date:
         # The move needs the server restarted on the new image first: its start applies the MongoDB migrations.
         restart = True if optional_migration is not None else None
         _update_image(
-            directory, image, current, local_image, nightshift_config, had_nightshift, ports_restricted, restart
+            directory,
+            image,
+            current,
+            local_image,
+            nightshift_config,
+            had_nightshift,
+            ports_restricted,
+            restart,
+            postgres_tls_pending=postgres_tls_pending,
         )
     if optional_migration is not None:
         _migrate_after_update(directory, optional_migration)

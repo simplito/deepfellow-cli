@@ -82,6 +82,8 @@ POSTGRES_ENV_KEYS = (
     "DF_POSTGRES_DB",
     "DF_POSTGRES_PORT",
 )
+# Not in POSTGRES_ENV_KEYS: they stay in `.env` through a rollback, so a retried migration uses them too.
+POSTGRES_TLS_ENV_KEYS = ("DF_POSTGRES_SSLMODE", "DF_POSTGRES_SSLROOTCERT")
 # Passwords DeepFellow Server refuses for PostgreSQL (see its `server/core/postgres.py`), plus its own default.
 POSTGRES_PLACEHOLDER_PASSWORDS = frozenset({"", "change-me", "secret"})
 
@@ -236,6 +238,8 @@ DOCKER_COMPOSE_SERVER_POSTGRES_ENVS = [
     "DF_POSTGRES_USER=${DF_POSTGRES_USER}",
     "DF_POSTGRES_PASSWORD=${DF_POSTGRES_PASSWORD}",
     "DF_POSTGRES_DB=${DF_POSTGRES_DB}",
+    "DF_POSTGRES_SSLMODE=${DF_POSTGRES_SSLMODE:-}",
+    "DF_POSTGRES_SSLROOTCERT=${DF_POSTGRES_SSLROOTCERT:-}",
 ]
 
 SERVER_CONTAINER_NAME = "server"

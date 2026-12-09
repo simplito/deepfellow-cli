@@ -48,6 +48,7 @@ from deepfellow.common.defaults import (
     POSTGRES_ENV_KEYS,
     POSTGRES_IMAGE,
     POSTGRES_ROLLBACK_ENV,
+    POSTGRES_TLS_ENV_KEYS,
     POSTGRES_WRITTEN_MARKER,
 )
 from deepfellow.common.docker import (
@@ -107,6 +108,9 @@ _DISPOSABLE_POSTGRES_READY_SECONDS = 120
 _DATABASE_ENV_PREFIXES = ("DF_DB_BACKEND=", "DF_MONGO_", "DF_POSTGRES_")
 _SERVER_SERVICES = ("server", "nightshift")
 _DB_BACKEND_ENV = "DF_DB_BACKEND=${DF_DB_BACKEND}"
+_POSTGRES_TLS_ENVS = [
+    env for env in DOCKER_COMPOSE_SERVER_POSTGRES_ENVS if env.split("=", 1)[0] in POSTGRES_TLS_ENV_KEYS
+]
 
 
 class ImageSupport(Enum):
@@ -170,6 +174,46 @@ def record_legacy_db_backend(directory: Path) -> bool:
             service["environment"] = [*service.get("environment", []), _DB_BACKEND_ENV]
     save_compose_file(compose, _compose_file(directory), quiet=True)
     return True
+
+
+def add_postgres_tls_envs(directory: Path) -> bool:
+    """Pass the PostgreSQL TLS settings to `server` and `nightshift` of an install on PostgreSQL.
+
+    An install from before `DF_POSTGRES_SSLMODE` and `DF_POSTGRES_SSLROOTCERT` passes only the other
+    `DF_POSTGRES_*` variables. A variable the service already has, also with a value written into
+    `compose.yaml` by hand, is left as it is. A service whose `environment` is a mapping only gets a
+    warning. `server` and `nightshift` get them on their next start.
+
+    Returns:
+        Whether they were added and `.env` sets one of them, so the server must be restarted to use it.
+    """
+    if get_db_backend(directory) != DB_BACKEND_POSTGRES:
+        return False
+    compose = load_compose_file(_compose_file(directory))
+    changed = False
+    for name in _SERVER_SERVICES:
+        service = compose["services"].get(name)
+        if service is None:
+            continue
+        environment = service.get("environment") or []
+        names = {env.split("=", 1)[0] for env in environment}
+        missing = [env for env in _POSTGRES_TLS_ENVS if env.split("=", 1)[0] not in names]
+        if not missing:
+            continue
+        if not isinstance(environment, list):
+            echo.warning(
+                f"The '{name}' service in compose.yaml sets `environment` as a mapping - add "
+                f"{', '.join(env.split('=', 1)[0] for env in missing)} to it by hand to use the PostgreSQL TLS "
+                "settings."
+            )
+            continue
+        service["environment"] = [*environment, *missing]
+        changed = True
+    if not changed:
+        return False
+    save_compose_file(compose, _compose_file(directory), quiet=True)
+    env = read_env_file(directory / ".env")
+    return any(env.get(key) for key in POSTGRES_TLS_ENV_KEYS)
 
 
 def has_mongo_rollback(directory: Path) -> bool:
@@ -1110,10 +1154,18 @@ def check_external_postgres(directory: Path) -> None:
         "host, _, port = os.environ['DF_POSTGRES_URL'].rpartition(':')\n"
         "if not host:\n"
         "    host, port = port, '5432'\n"
+        "def tls():\n"
+        "    try:\n"
+        "        from server.core.config import load_config\n"
+        "        from server.core.postgres import postgres_ssl\n"
+        "    except ImportError:\n"
+        "        return None\n"
+        "    return postgres_ssl(load_config())\n"
         "async def check():\n"
         "    connection = await asyncpg.connect(\n"
         "        host=host, port=int(port), user=os.environ['DF_POSTGRES_USER'],\n"
-        "        password=os.environ['DF_POSTGRES_PASSWORD'], database=os.environ['DF_POSTGRES_DB'], timeout=10,\n"
+        "        password=os.environ['DF_POSTGRES_PASSWORD'], database=os.environ['DF_POSTGRES_DB'], ssl=tls(),\n"
+        "        timeout=10,\n"
         "    )\n"
         "    try:\n"
         "        return await connection.fetchval(\"SELECT has_schema_privilege('public', 'CREATE')\")\n"
@@ -1163,7 +1215,8 @@ def remove_postgres(directory: Path) -> None:
 
     The server's own MongoDB entries in `compose.yaml` stay as they were, including ones added by hand.
     The `postgres` volume is kept, and so are the `DF_POSTGRES_*` values (in `postgres-rollback.env`):
-    the volume holds those credentials, so a retried migration can reuse them.
+    the volume holds those credentials, so a retried migration can reuse them. `DF_POSTGRES_SSLMODE`
+    and `DF_POSTGRES_SSLROOTCERT` stay in `.env`.
     """
     kept = _env_values(read_env_file(directory / ".env"), POSTGRES_ENV_KEYS)
     if kept:  # Nothing to keep when `add_postgres()` failed before writing them; don't clobber an older file.
@@ -1294,8 +1347,9 @@ def switch_to_mongo_only(directory: Path) -> None:
     variables from `mongo-rollback.env`; `DF_DB_BACKEND=mongo`, and the server image that ran on
     MongoDB is pinned again (when recorded). The `postgres` service and the
     `DF_POSTGRES_*` variables leave the install: the variables go to `postgres-rollback.env`, the
-    `postgres` volume stays. The `mongo` service is the one the migration kept in `mongo-rollback.yaml`,
-    or the current template without it. All or nothing: a failure leaves the install files as they were.
+    `postgres` volume stays. `DF_POSTGRES_SSLMODE` and `DF_POSTGRES_SSLROOTCERT` stay in `.env`.
+    The `mongo` service is the one the migration kept in `mongo-rollback.yaml`, or the current
+    template without it. All or nothing: a failure leaves the install files as they were.
 
     Raises:
         MigrationError: If `mongo-rollback.env` is missing.
