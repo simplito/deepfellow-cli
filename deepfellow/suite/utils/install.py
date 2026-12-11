@@ -319,6 +319,7 @@ _SERVER_CONFIG_FIELDS = frozenset(
         "rabbitmq_username",
         "rabbitmq_password",
         "otel_local",
+        "skip_service_upgrade",
     }
 )
 
@@ -702,6 +703,7 @@ def _server_config(
     explicitly_provided: Collection[str],
     skip_version_check: bool = False,
     checked_image: str | None = None,
+    skip_service_upgrade: bool = False,
 ) -> ServerInstallConfig:
     """Server's ask-phase: inspect() + resolve(), collecting every server-side prompt. No apply.
 
@@ -765,6 +767,7 @@ def _server_config(
         dev=False,
         bind_address=bind_address,
         explicitly_provided=explicitly_provided,
+        skip_service_upgrade=skip_service_upgrade,
     )
 
 
@@ -1334,6 +1337,7 @@ def install(
     rabbitmq_username: str = "",
     rabbitmq_password: str = "",
     otel_local: bool = False,
+    skip_service_upgrade: bool = False,
     allow_rootful: bool = False,
     explicitly_provided: Collection[str] = frozenset(),
     workspace_directory: Path = DF_WORKSPACE_DIRECTORY,
@@ -1434,6 +1438,8 @@ def install(
         rabbitmq_username: Username for RabbitMQ authentication.
         rabbitmq_password: Password for RabbitMQ authentication.
         otel_local: Whether to install a local debug-only OpenTelemetry collector.
+        skip_service_upgrade: On a reinstall of DeepFellow Server, keep the images its bundled services run instead of
+            upgrading them.
         allow_rootful: Whether a rootful Docker socket is acceptable without asking - it is still
             warned about. Checked on every run, `--resume` included, before any prompt. On a
             `--resume` past the infra configuration step, this check only gates the run: the socket
@@ -1706,6 +1712,7 @@ def install(
             explicitly_provided=server_explicitly_provided,
             skip_version_check=skip_version_check,
             checked_image=server_checked_image,
+            skip_service_upgrade=skip_service_upgrade,
         ),
         on_success=lambda cfg: setattr(install_state, "server_config", _server_config_to_dict(cfg)),
         on_skip=partial(_server_config_on_skip, install_state, explicitly_provided),

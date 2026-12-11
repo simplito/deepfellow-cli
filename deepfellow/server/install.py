@@ -171,6 +171,15 @@ def install(
         callback=validate_password,
         help="Admin user's password.",
     ),
+    skip_service_upgrade: bool = typer.Option(
+        False,
+        "--skip-service-upgrade",
+        help=(
+            "On a reinstall: keep the images the bundled services (Qdrant, Milvus, FalkorDB, RabbitMQ) run now. "
+            "Without it, those that hold data are upgraded to the versions this CLI bundles, backed up first, before "
+            "compose.yaml is rewritten. An unfinished upgrade can't be skipped."
+        ),
+    ),
 ) -> None:
     """Install DeepFellow Server with docker."""
     # merged[key] != own_default can't tell an explicitly-passed flag from an unpassed one when the
@@ -227,6 +236,7 @@ def install(
             postgres_database_name=postgres_database_name,
             postgres_username=postgres_username,
             postgres_password=postgres_password,
+            skip_service_upgrade=skip_service_upgrade,
         )
         set_default_server_directory(directory, force=False)
     except (InstallError, OSError) as exc:

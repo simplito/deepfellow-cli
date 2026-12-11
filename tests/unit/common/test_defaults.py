@@ -2,17 +2,31 @@
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
 import json
+import re
 from typing import Any
 
 import pytest
 
 from deepfellow.common.defaults import (
+    DOCKER_COMPOSE_FALKORDB,
     DOCKER_COMPOSE_INFRA,
+    DOCKER_COMPOSE_MILVUS,
+    DOCKER_COMPOSE_MONGO_DB,
+    DOCKER_COMPOSE_QDRANT,
+    DOCKER_COMPOSE_RABBITMQ,
     DOCKER_COMPOSE_SERVER_BASE_ENVS,
+    ETCD_UPGRADE_PATH,
+    FALKORDB_UPGRADE_PATH,
+    MILVUS_UPGRADE_PATH,
     MONGO_REPLICA_SET,
+    MONGO_UPGRADE_PATH,
     OTEL_COLLECTOR_CONFIG,
     OTEL_COLLECTOR_CONFIG_DEBUG_ONLY,
+    QDRANT_UPGRADE_PATH,
+    RABBITMQ_UPGRADE_PATH,
+    SEAWEEDFS_UPGRADE_PATH,
     SSL_CERT_FILE_ENV,
+    VOLUME_HELPER_IMAGE,
     mongo_replica_set_service,
 )
 
@@ -103,3 +117,37 @@ def test_otel_collector_config_project_id_set_before_batch(config: dict[str, Any
     processors = config["service"]["pipelines"][pipeline]["processors"]
 
     assert processors.index("attributes/df-project") < processors.index("batch")
+
+
+UPGRADE_PATHS = pytest.mark.parametrize(
+    ("path", "service"),
+    [
+        (QDRANT_UPGRADE_PATH, DOCKER_COMPOSE_QDRANT["qdrant"]),
+        (ETCD_UPGRADE_PATH, DOCKER_COMPOSE_MILVUS["etcd"]),
+        (SEAWEEDFS_UPGRADE_PATH, DOCKER_COMPOSE_MILVUS["seaweedfs"]),
+        (MILVUS_UPGRADE_PATH, DOCKER_COMPOSE_MILVUS["milvus"]),
+        (MONGO_UPGRADE_PATH, DOCKER_COMPOSE_MONGO_DB["mongo"]),
+        (FALKORDB_UPGRADE_PATH, DOCKER_COMPOSE_FALKORDB["falkordb"]),
+        (RABBITMQ_UPGRADE_PATH, DOCKER_COMPOSE_RABBITMQ["rabbitmq"]),
+    ],
+)
+
+
+@UPGRADE_PATHS
+def test_upgrade_path_ends_with_bundled_image(path: tuple[str, ...], service: dict[str, Any]) -> None:
+    assert path[-1] == service["image"]
+
+
+@UPGRADE_PATHS
+def test_upgrade_path_pins_every_step_by_digest(path: tuple[str, ...], service: dict[str, Any]) -> None:
+    assert all(re.search(r":[^/@]+@sha256:[0-9a-f]{64}$", image) for image in path)
+
+
+def test_qdrant_upgrade_path_goes_one_minor_version_at_a_time() -> None:
+    minors = [int(re.search(r":v1\.(\d+)\.", image)[1]) for image in QDRANT_UPGRADE_PATH]  # type: ignore[index]
+
+    assert minors == [16, 17, 18, 19]
+
+
+def test_volume_helper_image_is_pinned_by_digest() -> None:
+    assert re.fullmatch(r"debian:[^@]+@sha256:[0-9a-f]{64}", VOLUME_HELPER_IMAGE)

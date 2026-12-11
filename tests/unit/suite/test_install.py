@@ -110,6 +110,7 @@ def default_install_kwargs() -> dict:
         "rabbitmq_username": "",
         "rabbitmq_password": "",
         "otel_local": False,
+        "skip_service_upgrade": False,
         "allow_rootful": False,
         "workspace_directory": DF_WORKSPACE_DIRECTORY,
         "workspace_port": None,
@@ -286,6 +287,33 @@ def test_install_command_passes_allow_rootful_flag(
     assert result.exit_code == 0, result.output
     assert mock_install_util.call_count == 1
     assert mock_install_util.call_args.kwargs["allow_rootful"] is True
+
+
+@mock.patch("deepfellow.suite.install.install_util")
+def test_install_command_passes_skip_service_upgrade_flag(
+    mock_install_util: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_var in _ENVVAR_BOUND_OPTIONS:
+        monkeypatch.delenv(env_var, raising=False)
+
+    result = runner.invoke(
+        app,
+        [
+            "--admin-name",
+            "Admin",
+            "--admin-email",
+            "admin@example.com",
+            "--admin-password",
+            "Sup3r$ecret!",
+            "--skip-service-upgrade",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_install_util.call_args.kwargs["skip_service_upgrade"] is True
+    # Tracked, so a --resume past the server configuration warns that it was ignored.
+    assert "skip_service_upgrade" in mock_install_util.call_args.kwargs["explicitly_provided"]
 
 
 @mock.patch("deepfellow.suite.install.install_util")

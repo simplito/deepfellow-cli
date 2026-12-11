@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -17,14 +18,26 @@ from deepfellow.common.defaults import (
     DOCKER_COMPOSE_CONFIG_FILENAME,
     DOCKER_COMPOSE_RABBITMQ,
 )
+from deepfellow.common.docker import DockerError
 from deepfellow.common.state import state
 from deepfellow.server.database.migrate import MigrationOptions
 from deepfellow.server.update import (
+    INTERRUPTED_EXIT_CODE,
+    ServiceUpgradeDecision,
     _confirm_migration,
+    _describe_service_upgrade,
     _migrate_after_update,
     _migration_support,
     _offer_migration,
+    _pull_server_images,
+    _report_if_up_to_date,
+    _report_server_stopped,
     _resolve_image,
+    _resolve_service_upgrade,
+    _restart_choice,
+    _run_service_upgrade,
+    _runs_bundled_services,
+    _service_upgrade_server_too_old,
     _start_with_nightshift,
     _update_image,
     _update_with_migration,
@@ -32,13 +45,55 @@ from deepfellow.server.update import (
 )
 from deepfellow.server.utils.configure import NightshiftConfig
 from deepfellow.server.utils.postgres_migration import ImageSupport, MigrationError
+from deepfellow.server.utils.service_upgrade import (
+    Action,
+    GroupPlan,
+    ServicePlan,
+    ServiceUpgradeError,
+    UpgradePlan,
+)
 
 DF_SERVER_IMAGE = f"{DF_SERVER_IMAGE_HUB}:1.2.3"
 SNAPSHOT_DIR = Path("/fake/snapshots")
+QDRANT_UPGRADE = UpgradePlan(
+    services=(
+        ServicePlan(
+            "qdrant",
+            Action.UPGRADE,
+            "qdrant/qdrant:v1.15",
+            "qdrant/qdrant:v1.19.2@sha256:final",
+            steps=("qdrant/qdrant:v1.16.3@sha256:step", "qdrant/qdrant:v1.19.2@sha256:final"),
+        ),
+    ),
+    groups=(GroupPlan("qdrant", ("qdrant",), {"qdrant_data": "server_qdrant_data"}),),
+)
+RABBITMQ_REPIN = UpgradePlan(
+    services=(
+        ServicePlan("rabbitmq", Action.REPIN, "rabbitmq:4.3.6-management", "rabbitmq:4.3.6-management@sha256:digest"),
+    )
+)
+UNFINISHED_UPGRADE = UpgradePlan(services=QDRANT_UPGRADE.services, groups=QDRANT_UPGRADE.groups, record={"groups": {}})
+SERVICE_UPGRADE_KWARGS: dict[str, Any] = {
+    "local_image": False,
+    "skip_service_upgrade": False,
+    "include_mongo": True,
+    "previous_image": "",
+    "snapshot_dir": SNAPSHOT_DIR,
+    "migration_follows": False,
+}
 
 pytestmark = pytest.mark.usefixtures(
-    "_unversioned_cli", "install_on_postgres", "record_legacy_db_backend", "add_postgres_tls_envs"
+    "_unversioned_cli", "install_on_postgres", "record_legacy_db_backend", "add_postgres_tls_envs", "no_service_upgrade"
 )
+
+
+@pytest.fixture
+def no_service_upgrade(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Every update test finds the bundled services up to date and no unfinished upgrade, unless it says otherwise."""
+    mocked = Mock(return_value=UpgradePlan())
+    monkeypatch.setattr("deepfellow.server.update.plan_service_upgrade", mocked)
+    monkeypatch.setattr("deepfellow.server.update.unfinished_upgrade", Mock(return_value=None))
+    return mocked
 
 
 @pytest.fixture
@@ -106,6 +161,7 @@ def default_update_kwargs(directory: Path) -> dict:
         "postgres_database_name": DF_POSTGRES_DB,
         "postgres_username": "",
         "postgres_password": "",
+        "skip_service_upgrade": False,
     }
 
 
@@ -2689,7 +2745,9 @@ def test_update_of_mongo_install_to_postgres_only_image_migrates(
     assert mock_migration_support.call_args == mock.call(directory, image, False)
     assert mock_pre_migration_image.call_args == mock.call(directory)
     assert mock_confirm_migration.call_args == mock.call(directory, "pre-migration-image", True, asked)
-    assert mock_update_with_migration.call_args == mock.call(directory, image, False, None, confirmed)
+    assert mock_update_with_migration.call_args == mock.call(
+        directory, image, False, None, confirmed, services_changed=False, server_was_running=False
+    )
     assert mock_env_set.call_count == 0
     assert mock_run.call_count == 0
     assert mock_warn_nightshift_declined.call_count == (0 if had_nightshift else 1)
@@ -2726,7 +2784,7 @@ def test_update_declined_migration_changes_nothing(
     assert record_legacy_db_backend.call_count == 0
 
 
-@mock.patch("deepfellow.server.database.migrate.shutil.disk_usage", return_value=Mock(free=100))
+@mock.patch("deepfellow.common.disk.shutil.disk_usage", return_value=Mock(free=100))
 @mock.patch("deepfellow.server.database.migrate.mongo_data_size", return_value=1000)
 @mock.patch("deepfellow.server.database.migrate.echo")
 @mock.patch("deepfellow.server.update.confirm_wipe_postgres")
@@ -2774,6 +2832,7 @@ def test_update_command_delegates_every_option_to_update_server(mock_update_serv
         postgres_database_name="pg-db",
         postgres_username="pg-user",
         postgres_password="pg-password",
+        skip_service_upgrade=True,
     )
 
     assert mock_update_server.call_args == mock.call(
@@ -2796,6 +2855,7 @@ def test_update_command_delegates_every_option_to_update_server(mock_update_serv
         postgres_database_name="pg-db",
         postgres_username="pg-user",
         postgres_password="pg-password",
+        skip_service_upgrade=True,
     )
 
 
@@ -3083,3 +3143,812 @@ def test_update_offers_the_migration_only_for_an_image_where_it_is_optional(
 
     assert mock_offer_migration.call_count == 0
     assert mock_confirm_migration.call_count == (1 if support is ImageSupport.REQUIRED else 0)
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        (f"{DF_SERVER_IMAGE_HUB}:0.36.0", False),
+        (f"{DF_SERVER_IMAGE_HUB}:0.36", False),
+        (f"{DF_SERVER_IMAGE_HUB}:0.37.0", True),
+        (f"{DF_SERVER_IMAGE_HUB}:v0.37", True),
+        (f"{DF_SERVER_IMAGE_HUB}:1.0.0", True),
+        (f"{DF_SERVER_IMAGE_HUB}:latest", True),
+        ("deepfellow-server-dev", True),
+    ],
+)
+def test_runs_bundled_services_compares_with_the_minimum_server(image: str, expected: bool):
+    result = _runs_bundled_services(image)
+
+    assert result is expected
+
+
+def test_service_upgrade_server_too_old_names_the_target_server():
+    image = f"{DF_SERVER_IMAGE_HUB}:0.36.0"
+
+    result = _service_upgrade_server_too_old(image, False, "")
+
+    assert result == (
+        "The bundled services keep their versions: they need DeepFellow Server 0.37.0 or newer, and this update "
+        f"installs {image}."
+    )
+
+
+def test_service_upgrade_server_too_old_names_the_server_a_failed_migration_takes_back():
+    previous = f"{DF_SERVER_IMAGE_HUB}:0.36.0"
+
+    result = _service_upgrade_server_too_old(f"{DF_SERVER_IMAGE_HUB}:0.43.0", False, previous)
+
+    assert result is not None
+    assert f"a failed move of the data would take the server back to {previous}" in result
+    assert "The next `deepfellow server update` upgrades them." in result
+
+
+@pytest.mark.parametrize(
+    ("image", "local_image", "previous"),
+    [
+        (f"{DF_SERVER_IMAGE_HUB}:0.36.0", True, ""),
+        (f"{DF_SERVER_IMAGE_HUB}:0.43.0", False, ""),
+        (f"{DF_SERVER_IMAGE_HUB}:0.43.0", False, f"{DF_SERVER_IMAGE_HUB}:0.42.0"),
+    ],
+)
+def test_service_upgrade_server_too_old_returns_none_for_new_enough_servers(
+    image: str, local_image: bool, previous: str
+):
+    result = _service_upgrade_server_too_old(image, local_image, previous)
+
+    assert result is None
+
+
+@mock.patch("deepfellow.server.update.plan_service_upgrade")
+@mock.patch("deepfellow.server.update.unfinished_upgrade", return_value=None)
+def test_resolve_service_upgrade_skipped_by_the_flag_plans_nothing(
+    mock_unfinished: Mock, mock_plan: Mock, directory: Path
+):
+    result = _resolve_service_upgrade(
+        directory, DF_SERVER_IMAGE, **{**SERVICE_UPGRADE_KWARGS, "skip_service_upgrade": True}
+    )
+
+    assert result == ServiceUpgradeDecision(skipped=True)
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+@mock.patch("deepfellow.server.update.plan_service_upgrade")
+@mock.patch("deepfellow.server.update.unfinished_upgrade", return_value={"groups": {}})
+def test_resolve_service_upgrade_refuses_to_skip_an_unfinished_upgrade(
+    mock_unfinished: Mock, mock_plan: Mock, mock_refuse: Mock, directory: Path
+):
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **{**SERVICE_UPGRADE_KWARGS, "skip_service_upgrade": True})
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(directory, "--skip-service-upgrade can't skip an unfinished upgrade.")
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade")
+def test_resolve_service_upgrade_keeps_the_services_for_a_server_too_old_for_them(
+    mock_plan: Mock, mock_echo: Mock, directory: Path
+):
+    result = _resolve_service_upgrade(directory, f"{DF_SERVER_IMAGE_HUB}:0.36.0", **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(skipped=True)
+    assert "they need DeepFellow Server 0.37.0 or newer" in mock_echo.info.call_args.args[0]
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=UNFINISHED_UPGRADE)
+@mock.patch("deepfellow.server.update.unfinished_upgrade", return_value={"groups": {}})
+def test_resolve_service_upgrade_continues_an_unfinished_upgrade_whatever_the_server(
+    mock_unfinished: Mock, mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = True
+
+    result = _resolve_service_upgrade(directory, f"{DF_SERVER_IMAGE_HUB}:0.36.0", **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(plan=UNFINISHED_UPGRADE)
+    assert mock_plan.call_count == 1
+
+
+@pytest.mark.parametrize("include_mongo", [True, False])
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade")
+def test_resolve_service_upgrade_without_changes_only_prints_the_warnings(
+    mock_plan: Mock, mock_echo: Mock, include_mongo: bool, directory: Path
+):
+    mock_plan.return_value = UpgradePlan(warnings=("qdrant is custom",))
+
+    result = _resolve_service_upgrade(
+        directory, DF_SERVER_IMAGE, **{**SERVICE_UPGRADE_KWARGS, "include_mongo": include_mongo}
+    )
+
+    assert result == ServiceUpgradeDecision()
+    assert mock_plan.call_args.args[0] == directory
+    assert mock_plan.call_args.kwargs == {"include_mongo": include_mongo}
+    assert set(mock_plan.call_args.args[1]) == {
+        "qdrant",
+        "etcd",
+        "seaweedfs",
+        "milvus",
+        "mongo",
+        "falkordb",
+        "rabbitmq",
+    }
+    assert mock_echo.warning.call_args_list == [mock.call("qdrant is custom")]
+    assert mock_echo.confirm.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", side_effect=ServiceUpgradeError("Unknown volume."))
+def test_resolve_service_upgrade_exits_when_the_plan_is_refused(mock_plan: Mock, mock_echo: Mock, directory: Path):
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_echo.error.call_args == mock.call("Unknown volume.")
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_accepted_checks_the_space_and_returns_the_plan(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = True
+
+    result = _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(plan=QDRANT_UPGRADE)
+    assert mock_check_space.call_args == mock.call(QDRANT_UPGRADE, SNAPSHOT_DIR, 0)
+    assert mock_echo.confirm.call_args == mock.call("Upgrade these services now (backed up first)?", default=True)
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_asks_even_non_interactive_with_yes(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    state.non_interactive, state.yes = True, True
+    mock_echo.confirm.return_value = True
+
+    result = _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(plan=QDRANT_UPGRADE)
+    assert mock_echo.confirm.call_count == 1
+    assert mock_echo.confirm.call_args.kwargs == {"default": True}
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_non_interactive_without_yes_keeps_the_services(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    state.non_interactive = True
+
+    result = _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(skipped=True)
+    assert mock_echo.warning.call_args == mock.call(
+        "The bundled services keep their versions: a non-interactive update upgrades them only with --yes."
+    )
+    assert mock_echo.confirm.call_count == 0
+    assert mock_check_space.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=UNFINISHED_UPGRADE)
+@mock.patch("deepfellow.server.update.unfinished_upgrade", return_value={"groups": {}})
+def test_resolve_service_upgrade_non_interactive_without_yes_exits_on_an_unfinished_upgrade(
+    mock_unfinished: Mock, mock_plan: Mock, mock_echo: Mock, mock_refuse: Mock, directory: Path
+):
+    state.non_interactive = True
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(
+        directory, "A non-interactive update continues an unfinished upgrade only with --yes."
+    )
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_declined_keeps_the_services(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = False
+
+    result = _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(skipped=True)
+    assert mock_echo.info.call_args == mock.call(
+        "The bundled services keep their versions; `deepfellow server update` offers their upgrade again."
+    )
+
+
+@mock.patch("deepfellow.server.update.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=UNFINISHED_UPGRADE)
+@mock.patch("deepfellow.server.update.unfinished_upgrade", return_value={"groups": {}})
+def test_resolve_service_upgrade_declined_exits_on_an_unfinished_upgrade(
+    mock_unfinished: Mock,
+    mock_plan: Mock,
+    mock_echo: Mock,
+    mock_check_space: Mock,
+    mock_refuse: Mock,
+    directory: Path,
+):
+    mock_echo.confirm.return_value = False
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(directory, "The update can't go on without finishing the upgrade.")
+
+
+@mock.patch("deepfellow.server.update.snapshot_space")
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_leaves_room_for_the_mongo_snapshot_of_a_migration_that_follows(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, mock_snapshot_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = True
+    mock_snapshot_space.return_value.needed = 300
+
+    _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **{**SERVICE_UPGRADE_KWARGS, "migration_follows": True})
+
+    assert mock_snapshot_space.call_args == mock.call(directory, SNAPSHOT_DIR)
+    assert mock_check_space.call_args == mock.call(QDRANT_UPGRADE, SNAPSHOT_DIR, 300)
+
+
+@pytest.mark.parametrize(
+    "error", [ServiceUpgradeError("Not enough free disk space."), MigrationError("Not enough free disk space.")]
+)
+@mock.patch("deepfellow.server.update.snapshot_space")
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=QDRANT_UPGRADE)
+def test_resolve_service_upgrade_exits_when_the_space_check_fails(
+    mock_plan: Mock,
+    mock_echo: Mock,
+    mock_check_space: Mock,
+    mock_snapshot_space: Mock,
+    error: Exception,
+    directory: Path,
+):
+    mock_check_space.side_effect = error
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_echo.error.call_args == mock.call("Not enough free disk space.")
+    assert mock_echo.confirm.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.plan_service_upgrade", return_value=RABBITMQ_REPIN)
+def test_resolve_service_upgrade_of_a_repin_only_checks_no_space(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = True
+
+    result = _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **SERVICE_UPGRADE_KWARGS)
+
+    assert result == ServiceUpgradeDecision(plan=RABBITMQ_REPIN)
+    assert mock_check_space.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.echo")
+def test_describe_service_upgrade_tells_about_the_backup_and_the_stopped_server(mock_echo: Mock):
+    _describe_service_upgrade(QDRANT_UPGRADE, SNAPSHOT_DIR)
+
+    assert mock_echo.info.call_args == mock.call(
+        "The bundled services can be upgraded to the versions this CLI bundles:\n"
+        f"  {QDRANT_UPGRADE.describe()[0]}\n"
+        f"  Their data is backed up first, into {(SNAPSHOT_DIR / 'service-backups').as_posix()} (kept), and checked "
+        "after each step.\n"
+        "  DeepFellow Server is stopped while they are upgraded."
+    )
+
+
+@mock.patch("deepfellow.server.update.echo")
+def test_describe_service_upgrade_of_a_repin_mentions_no_backup(mock_echo: Mock):
+    _describe_service_upgrade(RABBITMQ_REPIN, SNAPSHOT_DIR)
+
+    assert mock_echo.info.call_args == mock.call(
+        "The bundled services can be upgraded to the versions this CLI bundles:\n"
+        "  rabbitmq: 4.3.6-management, re-pinned by digest (no data change)"
+    )
+
+
+@mock.patch("deepfellow.server.update.echo")
+def test_describe_service_upgrade_tells_that_an_unfinished_upgrade_continues(mock_echo: Mock):
+    plan = UpgradePlan(services=QDRANT_UPGRADE.services, groups=QDRANT_UPGRADE.groups, record={"groups": {}})
+
+    _describe_service_upgrade(plan, SNAPSHOT_DIR)
+
+    assert (
+        "An earlier upgrade of them is unfinished; it continues where it stopped." in mock_echo.info.call_args.args[0]
+    )
+
+
+@mock.patch("deepfellow.server.update.run")
+@mock.patch("deepfellow.server.update.image_present")
+def test_pull_server_images_pulls_the_missing_server_and_rabbitmq_images(
+    mock_image_present: Mock, mock_run: Mock, directory: Path
+):
+    mock_image_present.side_effect = [False, True]
+    config = NightshiftConfig(envs={}, docker_compose=DOCKER_COMPOSE_RABBITMQ)
+
+    _pull_server_images(directory, DF_SERVER_IMAGE, False, config)
+
+    assert mock_image_present.call_args_list == [
+        mock.call(DF_SERVER_IMAGE),
+        mock.call(DOCKER_COMPOSE_RABBITMQ["rabbitmq"]["image"]),
+    ]
+    assert mock_run.call_args_list == [
+        mock.call(["docker", "pull", DF_SERVER_IMAGE], cwd=directory, raises=DockerError)
+    ]
+
+
+@mock.patch("deepfellow.server.update.run")
+@mock.patch("deepfellow.server.update.image_present")
+def test_pull_server_images_pulls_no_local_image(mock_image_present: Mock, mock_run: Mock, directory: Path):
+    _pull_server_images(directory, DF_SERVER_IMAGE, True, None)
+
+    assert mock_image_present.call_count == 0
+    assert mock_run.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.run", side_effect=DockerError("no such host"))
+@mock.patch("deepfellow.server.update.image_present", return_value=False)
+def test_pull_server_images_exits_when_a_pull_fails(
+    mock_image_present: Mock, mock_run: Mock, mock_echo: Mock, directory: Path
+):
+    with pytest.raises(typer.Exit) as exc_info:
+        _pull_server_images(directory, DF_SERVER_IMAGE, False, None)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_echo.error.call_args == mock.call(
+        f"Unable to pull {DF_SERVER_IMAGE}. Nothing was upgraded; fix the cause and run `deepfellow server update` "
+        "again."
+    )
+
+
+def test_run_service_upgrade_without_a_plan_does_nothing(directory: Path):
+    result = _run_service_upgrade(directory, None, DF_SERVER_IMAGE, False, None, SNAPSHOT_DIR)
+
+    assert result == (False, False)
+
+
+@mock.patch("deepfellow.server.update.upgrade_services", return_value=True)
+@mock.patch("deepfellow.server.update._pull_server_images")
+@mock.patch("deepfellow.server.update.service_running_or_exit", return_value=True)
+def test_run_service_upgrade_pulls_the_server_images_before_the_upgrade(
+    mock_running: Mock, mock_pull: Mock, mock_upgrade: Mock, directory: Path, nightshift_config: NightshiftConfig
+):
+    manager = Mock()
+    manager.attach_mock(mock_running, "running")
+    manager.attach_mock(mock_pull, "pull")
+    manager.attach_mock(mock_upgrade, "upgrade")
+
+    result = _run_service_upgrade(directory, QDRANT_UPGRADE, DF_SERVER_IMAGE, False, nightshift_config, SNAPSHOT_DIR)
+
+    assert result == (True, True)
+    assert manager.mock_calls == [
+        mock.call.running("server", directory),
+        mock.call.pull(directory, DF_SERVER_IMAGE, False, nightshift_config),
+        mock.call.upgrade(directory, QDRANT_UPGRADE, SNAPSHOT_DIR, leave_running=True),
+    ]
+
+
+@mock.patch("deepfellow.server.update.upgrade_services", return_value=True)
+@mock.patch("deepfellow.server.update._pull_server_images")
+@mock.patch("deepfellow.server.update.service_running_or_exit", return_value=False)
+def test_run_service_upgrade_reports_the_server_ran_before_the_upgrade_it_continues_stopped_it(
+    mock_running: Mock, mock_pull: Mock, mock_upgrade: Mock, directory: Path
+):
+    plan = replace(QDRANT_UPGRADE, record={"groups": {}, "server_running": ["server"]})
+
+    result = _run_service_upgrade(directory, plan, DF_SERVER_IMAGE, False, None, SNAPSHOT_DIR)
+
+    assert result == (True, True)
+    assert mock_running.call_count == 0
+
+
+@pytest.mark.parametrize(("interrupted", "exit_code"), [(False, 1), (True, INTERRUPTED_EXIT_CODE)])
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update.upgrade_services")
+@mock.patch("deepfellow.server.update._pull_server_images")
+@mock.patch("deepfellow.server.update.service_running_or_exit", return_value=True)
+def test_run_service_upgrade_exits_with_the_error_when_the_upgrade_stops(
+    mock_running: Mock,
+    mock_pull: Mock,
+    mock_upgrade: Mock,
+    mock_echo: Mock,
+    interrupted: bool,
+    exit_code: int,
+    directory: Path,
+):
+    mock_upgrade.side_effect = ServiceUpgradeError("Upgrading qdrant stopped.", "restore", interrupted=interrupted)
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _run_service_upgrade(directory, QDRANT_UPGRADE, DF_SERVER_IMAGE, False, None, SNAPSHOT_DIR)
+
+    assert exc_info.value.exit_code == exit_code
+    assert mock_echo.error.call_args == mock.call("Upgrading qdrant stopped.")
+
+
+@pytest.mark.parametrize(
+    ("migration_follows", "services_changed", "server_was_running", "expected"),
+    [
+        (False, False, False, None),
+        (False, True, True, True),
+        (False, True, False, False),
+        (True, True, False, True),
+        (True, False, False, True),
+    ],
+)
+def test_restart_choice_restarts_without_asking_only_a_server_that_ran(
+    migration_follows: bool, services_changed: bool, server_was_running: bool, expected: bool | None
+):
+    result = _restart_choice(migration_follows, services_changed, server_was_running)
+
+    assert result is expected
+
+
+@pytest.mark.parametrize(("services_changed", "warnings"), [(True, 1), (False, 0)])
+@mock.patch("deepfellow.server.update.echo")
+def test_report_server_stopped_tells_how_to_start_the_server_after_upgraded_services(
+    mock_echo: Mock, services_changed: bool, warnings: int
+):
+    with pytest.raises(typer.Exit), _report_server_stopped(services_changed):
+        raise typer.Exit(1)
+
+    assert mock_echo.warning.call_count == warnings
+    if warnings:
+        assert "`deepfellow server start`" in mock_echo.warning.call_args.args[0]
+
+
+@mock.patch("deepfellow.server.update.warn_nightshift_declined")
+@mock.patch("deepfellow.server.update.get_running_service_image", return_value=DF_SERVER_IMAGE)
+@mock.patch("deepfellow.server.update.is_legacy_mongo_install", return_value=False)
+@mock.patch("deepfellow.server.update.echo")
+def test_report_if_up_to_date_says_the_bundled_services_were_not_upgraded(
+    mock_echo: Mock, mock_legacy: Mock, mock_running_image: Mock, mock_warn: Mock, directory: Path
+):
+    result = _report_if_up_to_date(directory, DF_SERVER_IMAGE, DF_SERVER_IMAGE, True, services_skipped=True)
+
+    assert result is True
+    assert mock_echo.success.call_args == mock.call(
+        "DeepFellow Server is already up to date (1.2.3; bundled services not upgraded)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("support", "offered", "include_mongo", "previous_image", "migration_follows"),
+    [
+        (None, None, False, "", False),
+        (ImageSupport.NONE, None, True, "", False),
+        (ImageSupport.OPTIONAL, None, True, "", False),
+        (ImageSupport.OPTIONAL, MigrationOptions(snapshot_dir=SNAPSHOT_DIR), False, "", True),
+        (ImageSupport.REQUIRED, None, False, "pre-migration-image", True),
+    ],
+)
+@mock.patch("deepfellow.server.update._migrate_after_update")
+@mock.patch("deepfellow.server.update._update_image")
+@mock.patch("deepfellow.server.update._update_with_migration")
+@mock.patch("deepfellow.server.update._run_service_upgrade", return_value=(False, False))
+@mock.patch("deepfellow.server.update._resolve_service_upgrade", return_value=ServiceUpgradeDecision())
+@mock.patch("deepfellow.server.update.refresh_ca_trust_bundle")
+@mock.patch("deepfellow.server.update.migrate_port_bindings", return_value=False)
+@mock.patch("deepfellow.server.update._confirm_migration")
+@mock.patch("deepfellow.server.update.pre_migration_image", return_value="pre-migration-image")
+@mock.patch("deepfellow.server.update._offer_migration")
+@mock.patch("deepfellow.server.update._migration_support")
+@mock.patch("deepfellow.server.update.has_nightshift_service", return_value=True)
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition", return_value=None)
+@mock.patch("deepfellow.server.update._resolve_image", return_value=DF_SERVER_IMAGE)
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_leaves_mongo_out_of_the_service_upgrade_when_its_data_moves(
+    mock_check_server_directory: Mock,
+    mock_assert_docker: Mock,
+    mock_read_env_file_to_dict: Mock,
+    mock_load_compose_file: Mock,
+    mock_resolve_image: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_has_nightshift_service: Mock,
+    mock_migration_support: Mock,
+    mock_offer_migration: Mock,
+    mock_pre_migration_image: Mock,
+    mock_confirm_migration: Mock,
+    mock_migrate_port_bindings: Mock,
+    mock_refresh_ca_trust_bundle: Mock,
+    mock_resolve_service_upgrade: Mock,
+    mock_run_service_upgrade: Mock,
+    mock_update_with_migration: Mock,
+    mock_update_image: Mock,
+    mock_migrate_after_update: Mock,
+    support: ImageSupport | None,
+    offered: MigrationOptions | None,
+    include_mongo: bool,
+    previous_image: str,
+    migration_follows: bool,
+    server_values: dict[str, str],
+    compose_data: dict[str, dict[str, dict[str, str]]],
+    default_update_kwargs: dict[str, Any],
+):
+    mock_read_env_file_to_dict.return_value = server_values
+    mock_load_compose_file.return_value = compose_data
+    mock_migration_support.return_value = support
+    mock_offer_migration.return_value = offered
+
+    update(**{**default_update_kwargs, "skip_service_upgrade": True})
+
+    assert mock_resolve_service_upgrade.call_args == mock.call(
+        default_update_kwargs["directory"],
+        DF_SERVER_IMAGE,
+        local_image=False,
+        skip_service_upgrade=True,
+        include_mongo=include_mongo,
+        previous_image=previous_image,
+        snapshot_dir=SNAPSHOT_DIR,
+        migration_follows=migration_follows,
+    )
+
+
+@mock.patch("deepfellow.server.update._update_with_migration")
+@mock.patch("deepfellow.server.update._run_service_upgrade", return_value=(True, True))
+@mock.patch("deepfellow.server.update._resolve_service_upgrade")
+@mock.patch("deepfellow.server.update.refresh_ca_trust_bundle")
+@mock.patch("deepfellow.server.update.migrate_port_bindings", return_value=False)
+@mock.patch("deepfellow.server.update._confirm_migration")
+@mock.patch("deepfellow.server.update.pre_migration_image", return_value="pre-migration-image")
+@mock.patch("deepfellow.server.update._migration_support", return_value=ImageSupport.REQUIRED)
+@mock.patch("deepfellow.server.update.has_nightshift_service", return_value=True)
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition", return_value=None)
+@mock.patch("deepfellow.server.update._resolve_image", return_value=DF_SERVER_IMAGE)
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_upgrades_the_services_after_the_ca_bundle_and_before_the_migration(
+    mock_check_server_directory: Mock,
+    mock_assert_docker: Mock,
+    mock_read_env_file_to_dict: Mock,
+    mock_load_compose_file: Mock,
+    mock_resolve_image: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_has_nightshift_service: Mock,
+    mock_migration_support: Mock,
+    mock_pre_migration_image: Mock,
+    mock_confirm_migration: Mock,
+    mock_migrate_port_bindings: Mock,
+    mock_refresh_ca_trust_bundle: Mock,
+    mock_resolve_service_upgrade: Mock,
+    mock_run_service_upgrade: Mock,
+    mock_update_with_migration: Mock,
+    nightshift_config: NightshiftConfig,
+    server_values: dict[str, str],
+    compose_data: dict[str, dict[str, dict[str, str]]],
+    default_update_kwargs: dict[str, Any],
+):
+    mock_read_env_file_to_dict.return_value = server_values
+    mock_load_compose_file.return_value = compose_data
+    mock_resolve_nightshift_addition.return_value = nightshift_config
+    mock_resolve_service_upgrade.return_value = ServiceUpgradeDecision(plan=QDRANT_UPGRADE)
+    manager = Mock()
+    manager.attach_mock(mock_resolve_nightshift_addition, "nightshift")
+    manager.attach_mock(mock_resolve_service_upgrade, "resolve")
+    manager.attach_mock(mock_refresh_ca_trust_bundle, "ca")
+    manager.attach_mock(mock_run_service_upgrade, "upgrade")
+    manager.attach_mock(mock_update_with_migration, "migrate")
+
+    update(**default_update_kwargs)
+
+    directory = default_update_kwargs["directory"]
+    assert [call[0] for call in manager.mock_calls] == ["nightshift", "resolve", "ca", "upgrade", "migrate"]
+    assert mock_run_service_upgrade.call_args == mock.call(
+        directory, QDRANT_UPGRADE, DF_SERVER_IMAGE, False, nightshift_config, SNAPSHOT_DIR
+    )
+
+
+@pytest.mark.parametrize(
+    ("decision", "outcome", "up_to_date_calls", "skipped", "restart"),
+    [
+        (ServiceUpgradeDecision(plan=QDRANT_UPGRADE), (True, True), 0, False, True),
+        (ServiceUpgradeDecision(plan=QDRANT_UPGRADE), (True, False), 0, False, False),
+        (ServiceUpgradeDecision(plan=QDRANT_UPGRADE), (False, True), 1, True, None),
+        (ServiceUpgradeDecision(skipped=True), (False, False), 1, True, None),
+        (ServiceUpgradeDecision(), (False, False), 1, False, None),
+    ],
+)
+@mock.patch("deepfellow.server.update._update_image")
+@mock.patch("deepfellow.server.update._report_if_up_to_date", return_value=False)
+@mock.patch("deepfellow.server.update._run_service_upgrade")
+@mock.patch("deepfellow.server.update._resolve_service_upgrade")
+@mock.patch("deepfellow.server.update.refresh_ca_trust_bundle")
+@mock.patch("deepfellow.server.update.migrate_port_bindings", return_value=False)
+@mock.patch("deepfellow.server.update.has_nightshift_service", return_value=True)
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition", return_value=None)
+@mock.patch("deepfellow.server.update._resolve_image", return_value=DF_SERVER_IMAGE)
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_restarts_after_upgraded_services_only_a_server_that_ran(
+    mock_check_server_directory: Mock,
+    mock_assert_docker: Mock,
+    mock_read_env_file_to_dict: Mock,
+    mock_load_compose_file: Mock,
+    mock_resolve_image: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_has_nightshift_service: Mock,
+    mock_migrate_port_bindings: Mock,
+    mock_refresh_ca_trust_bundle: Mock,
+    mock_resolve_service_upgrade: Mock,
+    mock_run_service_upgrade: Mock,
+    mock_report_if_up_to_date: Mock,
+    mock_update_image: Mock,
+    decision: ServiceUpgradeDecision,
+    outcome: tuple[bool, bool],
+    up_to_date_calls: int,
+    skipped: bool,
+    restart: bool | None,
+    server_values: dict[str, str],
+    compose_data: dict[str, dict[str, dict[str, str]]],
+    default_update_kwargs: dict[str, Any],
+):
+    mock_read_env_file_to_dict.return_value = server_values
+    mock_load_compose_file.return_value = compose_data
+    mock_resolve_service_upgrade.return_value = decision
+    mock_run_service_upgrade.return_value = outcome
+
+    update(**default_update_kwargs)
+
+    directory = default_update_kwargs["directory"]
+    assert mock_report_if_up_to_date.call_count == up_to_date_calls
+    if up_to_date_calls:
+        assert mock_report_if_up_to_date.call_args == mock.call(directory, DF_SERVER_IMAGE, "some-image", True, skipped)
+    assert mock_update_image.call_count == 1
+    assert mock_update_image.call_args.args[-1] is restart
+
+
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch("deepfellow.server.update._update_image", side_effect=typer.Exit(1))
+@mock.patch("deepfellow.server.update._run_service_upgrade", return_value=(True, True))
+@mock.patch("deepfellow.server.update._resolve_service_upgrade")
+@mock.patch("deepfellow.server.update.refresh_ca_trust_bundle")
+@mock.patch("deepfellow.server.update.migrate_port_bindings", return_value=False)
+@mock.patch("deepfellow.server.update.has_nightshift_service", return_value=True)
+@mock.patch("deepfellow.server.update.resolve_nightshift_addition", return_value=None)
+@mock.patch("deepfellow.server.update._resolve_image", return_value=DF_SERVER_IMAGE)
+@mock.patch("deepfellow.server.update.load_compose_file")
+@mock.patch("deepfellow.server.update.read_env_file_to_dict")
+@mock.patch("deepfellow.server.update.assert_docker")
+@mock.patch("deepfellow.server.update.check_server_directory")
+def test_update_failing_after_upgraded_services_says_the_server_is_stopped(
+    mock_check_server_directory: Mock,
+    mock_assert_docker: Mock,
+    mock_read_env_file_to_dict: Mock,
+    mock_load_compose_file: Mock,
+    mock_resolve_image: Mock,
+    mock_resolve_nightshift_addition: Mock,
+    mock_has_nightshift_service: Mock,
+    mock_migrate_port_bindings: Mock,
+    mock_refresh_ca_trust_bundle: Mock,
+    mock_resolve_service_upgrade: Mock,
+    mock_run_service_upgrade: Mock,
+    mock_update_image: Mock,
+    mock_echo: Mock,
+    server_values: dict[str, str],
+    compose_data: dict[str, dict[str, dict[str, str]]],
+    default_update_kwargs: dict[str, Any],
+):
+    mock_read_env_file_to_dict.return_value = server_values
+    mock_load_compose_file.return_value = compose_data
+    mock_resolve_service_upgrade.return_value = ServiceUpgradeDecision(plan=QDRANT_UPGRADE)
+
+    with pytest.raises(typer.Exit):
+        update(**default_update_kwargs)
+
+    assert mock_echo.warning.call_args == mock.call(
+        "The bundled services were upgraded, but DeepFellow Server is stopped; `deepfellow server start` starts it "
+        "once the cause is fixed."
+    )
+
+
+@mock.patch("deepfellow.server.update.snapshot_space")
+@mock.patch("deepfellow.server.update.check_space")
+@mock.patch("deepfellow.server.update.echo")
+@mock.patch(
+    "deepfellow.server.update.plan_service_upgrade",
+    return_value=replace(UNFINISHED_UPGRADE, record={"groups": {"qdrant": {"backup_done": True}}}),
+)
+def test_resolve_service_upgrade_checks_the_room_to_migrate_of_an_upgrade_already_backed_up(
+    mock_plan: Mock, mock_echo: Mock, mock_check_space: Mock, mock_snapshot_space: Mock, directory: Path
+):
+    mock_echo.confirm.return_value = True
+
+    _resolve_service_upgrade(directory, DF_SERVER_IMAGE, **{**SERVICE_UPGRADE_KWARGS, "migration_follows": True})
+
+    assert mock_check_space.call_args == mock.call(mock_plan.return_value, SNAPSHOT_DIR, 0)
+    assert mock_snapshot_space.call_count == 0
+
+
+@mock.patch("deepfellow.server.update.run_migration")
+@mock.patch("deepfellow.server.update.migrate_mongo_to_app_user", return_value=False)
+@mock.patch("deepfellow.server.update.is_legacy_mongo_install", return_value=True)
+@mock.patch("deepfellow.server.update.echo")
+def test_update_with_migration_says_the_server_is_stopped_when_the_services_were_upgraded(
+    mock_echo: Mock,
+    mock_is_legacy_mongo_install: Mock,
+    mock_migrate_mongo_to_app_user: Mock,
+    mock_run_migration: Mock,
+    directory: Path,
+) -> None:
+    with pytest.raises(typer.Exit) as exc_info:
+        _update_with_migration(
+            directory,
+            DF_SERVER_IMAGE,
+            False,
+            None,
+            MigrationOptions(snapshot_dir=SNAPSHOT_DIR),
+            services_changed=True,
+            server_was_running=True,
+        )
+
+    assert exc_info.value.exit_code == 1
+    assert mock_echo.error.call_args == mock.call(
+        "The update stopped before moving the data: MongoDB still uses its root account for DeepFellow Server. "
+        "DeepFellow Server, stopped for the upgrade of the bundled services, keeps its previous version on MongoDB; "
+        "`deepfellow server start` starts it; fix the cause and run `deepfellow server update` again."
+    )
+    assert mock_run_migration.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("services_changed", "server_was_running", "server_stopped"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+@mock.patch("deepfellow.server.update.run_migration")
+@mock.patch("deepfellow.server.update.is_legacy_mongo_install", return_value=False)
+@mock.patch("deepfellow.server.update.echo")
+def test_update_with_migration_lets_a_failed_migration_start_the_server_the_service_upgrade_stopped(
+    mock_echo: Mock,
+    mock_is_legacy_mongo_install: Mock,
+    mock_run_migration: Mock,
+    services_changed: bool,
+    server_was_running: bool,
+    server_stopped: bool,
+    directory: Path,
+) -> None:
+    _update_with_migration(
+        directory,
+        DF_SERVER_IMAGE,
+        False,
+        None,
+        MigrationOptions(snapshot_dir=SNAPSHOT_DIR),
+        services_changed=services_changed,
+        server_was_running=server_was_running,
+    )
+
+    assert mock_run_migration.call_args.kwargs["server_stopped"] is server_stopped

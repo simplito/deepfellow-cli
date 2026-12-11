@@ -50,6 +50,7 @@ from deepfellow.common.defaults import (
     POSTGRES_ROLLBACK_ENV,
     POSTGRES_TLS_ENV_KEYS,
     POSTGRES_WRITTEN_MARKER,
+    SERVER_SERVICES,
 )
 from deepfellow.common.docker import (
     DockerError,
@@ -106,7 +107,6 @@ _DISPOSABLE_MONGO_READY_SECONDS = 120
 _DISPOSABLE_POSTGRES_USER = "dryrun"
 _DISPOSABLE_POSTGRES_READY_SECONDS = 120
 _DATABASE_ENV_PREFIXES = ("DF_DB_BACKEND=", "DF_MONGO_", "DF_POSTGRES_")
-_SERVER_SERVICES = ("server", "nightshift")
 _DB_BACKEND_ENV = "DF_DB_BACKEND=${DF_DB_BACKEND}"
 _POSTGRES_TLS_ENVS = [
     env for env in DOCKER_COMPOSE_SERVER_POSTGRES_ENVS if env.split("=", 1)[0] in POSTGRES_TLS_ENV_KEYS
@@ -168,7 +168,7 @@ def record_legacy_db_backend(directory: Path) -> bool:
         return False
     save_env_file(env_file, {"DF_DB_BACKEND": LEGACY_DB_BACKEND}, quiet=True)
     compose = load_compose_file(_compose_file(directory))
-    for name in _SERVER_SERVICES:
+    for name in SERVER_SERVICES:
         service = compose["services"].get(name)
         if service is not None and _DB_BACKEND_ENV not in service.get("environment", []):
             service["environment"] = [*service.get("environment", []), _DB_BACKEND_ENV]
@@ -191,7 +191,7 @@ def add_postgres_tls_envs(directory: Path) -> bool:
         return False
     compose = load_compose_file(_compose_file(directory))
     changed = False
-    for name in _SERVER_SERVICES:
+    for name in SERVER_SERVICES:
         service = compose["services"].get(name)
         if service is None:
             continue
@@ -663,7 +663,7 @@ def stop_server_services(directory: Path) -> None:
         MigrationError: If they can't be stopped.
     """
     installed = load_compose_file(_compose_file(directory)).get("services", {})
-    services = [name for name in _SERVER_SERVICES if name in installed]
+    services = [name for name in SERVER_SERVICES if name in installed]
     _run_or_raise(["docker", "compose", "stop", *services], directory, "Unable to stop DeepFellow Server.")
 
 
@@ -989,7 +989,7 @@ def run_cutover(
 
 def _set_server_database_envs(compose: dict[str, Any], envs: Sequence[str], keep: Sequence[str] = ()) -> None:
     """Give `server` and `nightshift` `envs` as their database variables, plus the entries in `keep`."""
-    for name in _SERVER_SERVICES:
+    for name in SERVER_SERVICES:
         service = compose["services"].get(name)
         if service is None:
             continue
@@ -1002,7 +1002,7 @@ def _set_server_database_envs(compose: dict[str, Any], envs: Sequence[str], keep
 
 def _set_server_dependency(compose: dict[str, Any], dependency: str, present: bool) -> None:
     """Add or remove `dependency` (healthy) in the `depends_on` of `server` and `nightshift`."""
-    for name in _SERVER_SERVICES:
+    for name in SERVER_SERVICES:
         service = compose["services"].get(name)
         if service is None:
             continue
@@ -1123,7 +1123,7 @@ def add_postgres(
         _set_server_dependency(compose, DB_BACKEND_POSTGRES, present=True)
     current = [
         env
-        for service in _SERVER_SERVICES
+        for service in SERVER_SERVICES
         for env in compose["services"].get(service, {}).get("environment", [])
         if env.startswith(_DATABASE_ENV_PREFIXES)
     ]
@@ -1226,7 +1226,7 @@ def remove_postgres(directory: Path) -> None:
     _set_server_dependency(compose, DB_BACKEND_POSTGRES, present=False)
     mongo_envs = [
         env
-        for service in _SERVER_SERVICES
+        for service in SERVER_SERVICES
         for env in compose["services"].get(service, {}).get("environment", [])
         if env.startswith(("DF_DB_BACKEND=", "DF_MONGO_"))
     ]

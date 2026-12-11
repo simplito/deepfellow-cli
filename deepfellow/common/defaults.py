@@ -101,6 +101,14 @@ POSTGRES_WRITTEN_MARKER = "postgres-written"
 # In the install directory: the image a migration replaced and the one it pinned, while the migration may still need
 # to pin the replaced one again - kept after a migration cut off before it could (power loss, kill -9).
 MIGRATION_IMAGE_PIN_ENV = "migration-image-pin.env"
+# Under the snapshot directory, so the backups of a bundled service upgrade outlive `server uninstall` as well.
+SERVICE_BACKUPS_SUBDIRECTORY = "service-backups"
+# In the install directory: the progress of a bundled service upgrade, present while one is unfinished.
+SERVICE_UPGRADE_RECORD = "service-upgrade.json"
+# In the install directory: held while a bundled service upgrade runs, so two can't run at once.
+SERVICE_UPGRADE_LOCK = "service-upgrade.lock"
+# The services of an install that run DeepFellow Server's image and write to its databases.
+SERVER_SERVICES = ("server", "nightshift")
 
 # Host address for ports of server-only services; `-` keeps an empty value (all interfaces).
 DF_INTERNAL_BIND_ADDRESS = "127.0.0.1"
@@ -276,10 +284,12 @@ DOCKER_COMPOSE_SERVER_VECTOR_DB_MILVUS_ENVS = [
     "DF_VECTOR_DATABASE__PROVIDER__PASSWORD=${DF_VECTOR_DATABASE__PROVIDER__PASSWORD}",
 ]
 
+QDRANT_IMAGE = "qdrant/qdrant:v1.19.2@sha256:b7b0444c4c351c970b98e90a6f89c2ee4287c65b44e52b4cb503fa5b2aa927ad"
+
 DOCKER_COMPOSE_QDRANT = {
     "qdrant": {
         "container_name": "qdrant",
-        "image": "qdrant/qdrant:v1.19.2@sha256:b7b0444c4c351c970b98e90a6f89c2ee4287c65b44e52b4cb503fa5b2aa927ad",
+        "image": QDRANT_IMAGE,
         "restart": "always",
         "expose": [6333, 6334, 6335],
         "volumes": ["qdrant_data:/qdrant/storage"],
@@ -300,10 +310,14 @@ DOCKER_COMPOSE_QDRANT = {
     }
 }
 
+ETCD_IMAGE = "quay.io/coreos/etcd:v3.5.34@sha256:2c029095680c13c2b36116cc3935e1b0cddc0f5af78004457fd863616d8d072b"
+SEAWEEDFS_IMAGE = "chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d"
+MILVUS_IMAGE = "milvusdb/milvus:v2.6.25@sha256:29f7668e64df1c6d5cdadbfbee99f38c72e4001054f149a298725acae57230ad"
+
 DOCKER_COMPOSE_MILVUS = {
     "etcd": {
         "container_name": "etcd",
-        "image": "quay.io/coreos/etcd:v3.5.34@sha256:2c029095680c13c2b36116cc3935e1b0cddc0f5af78004457fd863616d8d072b",
+        "image": ETCD_IMAGE,
         "environment": [
             "ETCD_AUTO_COMPACTION_MODE=revision",
             "ETCD_AUTO_COMPACTION_RETENTION=1000",
@@ -327,7 +341,7 @@ DOCKER_COMPOSE_MILVUS = {
         "container_name": "seaweedfs",
         # minio/minio has removed most historical release tags from Docker Hub, so we use
         # SeaweedFS's S3 gateway as an S3-compatible drop-in replacement for Milvus' object storage.
-        "image": "chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d",
+        "image": SEAWEEDFS_IMAGE,
         "volumes": [
             "seaweedfs:/data",
             "./seaweedfs_s3_config.json:/etc/seaweedfs/s3_config.json",
@@ -361,7 +375,7 @@ DOCKER_COMPOSE_MILVUS = {
     },
     "milvus": {
         "container_name": "milvus",
-        "image": "milvusdb/milvus:v2.6.25@sha256:29f7668e64df1c6d5cdadbfbee99f38c72e4001054f149a298725acae57230ad",
+        "image": MILVUS_IMAGE,
         "command": "milvus run standalone",
         "security_opt": ["seccomp:unconfined"],
         "environment": [
@@ -423,10 +437,12 @@ db.createUser({
 EOF
 """
 
+MONGO_IMAGE = "mongo:8.2.12@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3"
+
 DOCKER_COMPOSE_MONGO_DB = {
     "mongo": {
         "container_name": "mongo",
-        "image": "mongo:8.2.12@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3",
+        "image": MONGO_IMAGE,
         "restart": "always",
         "ports": [f"{INTERNAL_BIND_ADDRESS}:${{DF_MONGO_PORT}}:27017"],
         "volumes": [
@@ -451,7 +467,6 @@ DOCKER_COMPOSE_MONGO_DB = {
     }
 }
 
-MONGO_IMAGE = "mongo:8.2.12@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3"
 MONGO_REPLICA_SET = "rs0"
 
 POSTGRES_IMAGE = "postgres:19.0@sha256:bb6e70add742cd868fb62cb3b2f67d1dd2bdd2b65a521e778420748753687c60"
@@ -590,10 +605,13 @@ DOCKER_COMPOSE_SERVER_FALKORDB_ENVS = [
     "DF_GRAPH__EMBEDDING_DIM=${DF_GRAPH__EMBEDDING_DIM}",
 ]
 
+# Not 4.22.2: it drops range-index entries for 0, 0.0 and false whenever it loads a graph from RDB.
+FALKORDB_IMAGE = "falkordb/falkordb:v4.22.6@sha256:b5aa1d93245caaa5cf084b087b07718a681d8d47f87f99a4bf63838c0fdf06f4"
+
 DOCKER_COMPOSE_FALKORDB = {
     "falkordb": {
         "container_name": "falkordb",
-        "image": "falkordb/falkordb:v4.22.2@sha256:03f53c46223ac2c0aab05ede7c6a8d9299255b7fd228909424f2c453f7a8cfcd",
+        "image": FALKORDB_IMAGE,
         "restart": "always",
         "expose": ["6379", "3000"],
         "volumes": ["falkordb_data:/var/lib/falkordb/data"],
@@ -641,10 +659,12 @@ DOCKER_COMPOSE_SERVER_RABBITMQ_ENVS = [
     "DF_RABBITMQ_PASSWORD=${DF_RABBITMQ_PASSWORD}",
 ]
 
+RABBITMQ_IMAGE = "rabbitmq:4.3.6-management@sha256:54cb013d76cd1fd6c0a0708f34062ad61c452bb6f016b434c6c33f1a765d2b58"
+
 DOCKER_COMPOSE_RABBITMQ: dict[str, Any] = {
     "rabbitmq": {
         "container_name": "rabbitmq",
-        "image": "rabbitmq:4.3.6-management@sha256:54cb013d76cd1fd6c0a0708f34062ad61c452bb6f016b434c6c33f1a765d2b58",
+        "image": RABBITMQ_IMAGE,
         "hostname": "rabbitmq",
         "restart": "always",
         "expose": [str(DF_RABBITMQ_PORT), str(DF_RABBITMQ_MANAGEMENT_PORT)],
@@ -663,6 +683,38 @@ DOCKER_COMPOSE_RABBITMQ: dict[str, Any] = {
         },
     }
 }
+
+# How an installed bundled service reaches the image this CLI bundles, in order; the last entry is that image.
+# An install starts at the first entry newer than what it runs.
+# Qdrant supports going only one minor version at a time, each step on the latest patch of its minor: 1.16.3
+# migrates RocksDB to Gridstore (and fixes its flush corruption), and 1.17+ no longer loads RocksDB.
+QDRANT_UPGRADE_PATH = (
+    "qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46",
+    "qdrant/qdrant:v1.17.1@sha256:94728574965d17c6485dd361aa3c0818b325b9016dac5ea6afec7b4b2700865f",
+    "qdrant/qdrant:v1.18.3@sha256:0bd98fa7977f1e75694779359ca4e212822e5a71334e28421182f72f209d5286",
+    QDRANT_IMAGE,
+)
+# Patch upgrades within 3.5.
+ETCD_UPGRADE_PATH = (ETCD_IMAGE,)
+# 3.97 -> 4.x keeps the data format; 4.x only chowns /data to uid 1000 at startup.
+SEAWEEDFS_UPGRADE_PATH = (SEAWEEDFS_IMAGE,)
+# Patch upgrades within 2.6.
+MILVUS_UPGRADE_PATH = (MILVUS_IMAGE,)
+# Patch upgrades within 8.2, followed by the feature compatibility version "8.2".
+MONGO_UPGRADE_PATH = (MONGO_IMAGE,)
+# 4.22 loads the RDB encodings 4.12 writes; there is no way back once it has saved.
+FALKORDB_UPGRADE_PATH = (FALKORDB_IMAGE,)
+# The same version as every earlier install, only pinned by digest now.
+RABBITMQ_UPGRADE_PATH = (RABBITMQ_IMAGE,)
+
+# Backs up, restores and chowns the volumes of stopped services. GNU tar, as BusyBox tar isn't known to handle
+# files over 8 GiB (SeaweedFS volumes reach about 30 GB) or `--numeric-owner` on extract. Pinned, so it keeps
+# working offline once pulled.
+VOLUME_HELPER_IMAGE = "debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+
+# The first DeepFellow Server release shipped with the bundled service versions above. An older server's
+# Qdrant and Milvus clients don't work with them (Qdrant 1.17 changed its gRPC format).
+MIN_SERVER_FOR_BUNDLED_SERVICES = "0.37.0"
 
 # NOTE: nightshift reuses the server image, running the worker module instead of the API. Its
 # storage volume and the server's environment are added onto this base by apply() - see

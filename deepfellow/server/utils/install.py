@@ -39,12 +39,15 @@ from deepfellow.common.defaults import (
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
     DF_SERVER_PORT,
+    DF_SERVER_SNAPSHOT_DIRECTORY,
     DF_SERVER_STORAGE_DIRECTORY,
     DOCKER_COMPOSE_CONFIG_FILENAME,
+    DOCKER_COMPOSE_FALKORDB,
     DOCKER_COMPOSE_MILVUS,
     DOCKER_COMPOSE_NIGHTSHIFT,
     DOCKER_COMPOSE_POSTGRES,
     DOCKER_COMPOSE_QDRANT,
+    DOCKER_COMPOSE_RABBITMQ,
     DOCKER_COMPOSE_SERVER,
     DOCKER_COMPOSE_SERVER_BASE_ENVS,
     DOCKER_COMPOSE_SERVER_FALKORDB_ENVS,
@@ -64,6 +67,7 @@ from deepfellow.common.docker import (
     ca_trust_volume,
     ensure_network,
     is_all_interfaces,
+    load_compose_file,
     local_url,
     save_compose_file,
     write_ca_trust_bundle,
@@ -107,12 +111,28 @@ from deepfellow.server.utils.minio_migration import (
     migrate_minio_data_to_seaweedfs,
     should_keep_existing_minio,
 )
+from deepfellow.server.utils.service_upgrade import (
+    BUNDLED_SERVICES,
+    Action,
+    ServiceUpgradeError,
+    UpgradePlan,
+    added_service_volumes,
+    check_space,
+    describe_upgrade,
+    plan_service_upgrade,
+    resumed_services,
+    unfinished_upgrade,
+    unfinished_upgrade_notice,
+    upgrade_services,
+)
 from deepfellow.server.utils.storage import config_json_exists
 from deepfellow.server.utils.systemd import reconcile_nightshift_schedule
 from deepfellow.server.utils.templates import dispatch_post_start_action, resolve_template
 from deepfellow.server.utils.users import apply_admin
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# Upgrade actions that keep a service's image; a reinstall writes the image the plan decided for it.
+_KEPT_ACTIONS = (Action.KEEP_NEWER, Action.UNSUPPORTED, Action.CUSTOM)
 
 ALL_INTERFACES_WARNING = (
     "DeepFellow Server port is published on all network interfaces, and Docker bypasses host firewalls "
@@ -490,6 +510,9 @@ class InstallConfig:
     legacy_minio_keep_confirmed: bool = False
     # Defaulted so a suite install state file persisted before this field existed still loads.
     bind_address: str = DF_SERVER_BIND_ADDRESS
+    # Whether apply() upgrades the bundled services that already hold data before it rebuilds compose.yaml; False
+    # (--skip-service-upgrade) keeps the images they run. Defaulted, like bind_address, for older suite state files.
+    upgrade_bundled_services: bool = True
 
 
 def _resolve_legacy_minio_decision(
@@ -599,6 +622,110 @@ def resolve_database(directory: Path, options: DatabaseOptions, original_env_con
     return DatabaseConfig(envs={"DF_DB_BACKEND": DB_BACKEND_POSTGRES, **postgres_env}, local=not custom)
 
 
+# The compose definitions of the bundled services a reinstall can add, for the volumes they would start on.
+_BUNDLED_DEFINITIONS: dict[str, Any] = {
+    **DOCKER_COMPOSE_QDRANT,
+    **DOCKER_COMPOSE_MILVUS,
+    **DOCKER_COMPOSE_FALKORDB,
+    **DOCKER_COMPOSE_RABBITMQ,
+}
+
+
+def local_bundled_services(config: InstallConfig) -> frozenset[str]:
+    """Return the bundled services the install runs itself, as `config` decides.
+
+    Never MongoDB: a reinstall is on PostgreSQL. A legacy MinIO isn't one either: it is upgraded, or kept, with Milvus.
+    """
+    services: set[str] = set()
+    if config.is_vectordb_active and not config.is_custom_vector_db_server:
+        services.update({"qdrant"} if config.vectordb_type == "qdrant" else {"etcd", "seaweedfs", "milvus"})
+    if config.falkordb.docker_compose:
+        services.add("falkordb")
+    if config.nightshift.docker_compose:
+        services.add("rabbitmq")
+    return frozenset(services)
+
+
+def resolve_service_upgrade(config: InstallConfig) -> None:
+    """Decide what a reinstall does with the bundled services that already hold data, and say it. Changes nothing.
+
+    There is no question: a reinstall upgrades them (backed up first), unless `--skip-service-upgrade` keeps their
+    images. `apply()` plans again from the files, as a replayed config may be stale.
+
+    Raises:
+        InstallError: If an unfinished upgrade would be skipped or left behind, a bundled service being added would
+            start on a volume of unknown version, or the upgrade can't be planned or its backup doesn't fit.
+    """
+    directory = config.directory
+    local = local_bundled_services(config)
+    if unfinished_upgrade(directory) is not None:
+        _refuse_leaving_unfinished_upgrade(config, local)
+    try:
+        added = added_service_volumes(directory, {name: _BUNDLED_DEFINITIONS[name] for name in local})
+    except ServiceUpgradeError as exc:
+        raise InstallError(str(exc)) from exc
+    if added:
+        raise _added_volumes_error(directory, added)
+    if not config.upgrade_bundled_services:
+        return
+    try:
+        plan = plan_service_upgrade(directory, local, include_mongo=False)
+        for warning in plan.warnings:
+            echo.warning(warning)
+        if plan.changes:
+            _describe_service_upgrade(plan)
+            check_space(plan, DF_SERVER_SNAPSHOT_DIRECTORY, snapshot_dir_option=False)
+    except ServiceUpgradeError as exc:
+        raise InstallError(str(exc)) from exc
+
+
+def _added_volumes_error(directory: Path, added: dict[str, str]) -> InstallError:
+    """Return the error of bundled services being added onto existing Docker volumes, whose version is unknown."""
+    names = ", ".join(sorted(added))
+    volumes = " ".join(added[name] for name in sorted(added))
+    remove = f"Remove the volume if its data isn't needed (`docker volume rm {volumes}`)"
+    if load_compose_file(directory / DOCKER_COMPOSE_CONFIG_FILENAME).get("services"):
+        return InstallError(
+            f"This reinstall adds {names}, whose Docker volume already exists ({volumes}) although compose.yaml "
+            f"doesn't run it, so the version of its data is unknown and the bundled version may not load it. {remove}, "
+            "or reinstall keeping the current choice of services. Nothing was changed."
+        )
+    return InstallError(
+        f"The Docker volume of {names} already exists ({volumes}), left by an earlier install in this directory "
+        "(`server uninstall` keeps the volumes), so the version of its data is unknown and the bundled version may "
+        f"not load it. {remove}, or install into another directory, which gets new volumes. Nothing was changed."
+    )
+
+
+def _refuse_leaving_unfinished_upgrade(config: InstallConfig, local: Collection[str]) -> None:
+    """Refuse a reinstall that would skip an unfinished upgrade, or drop a service it hasn't finished.
+
+    Raises:
+        InstallError: If it would; the message says how to continue or undo the upgrade.
+    """
+    if not config.upgrade_bundled_services:
+        raise _skipped_unfinished_upgrade(config.directory)
+    notice = unfinished_upgrade_notice(config.directory) or ""
+    dropped = sorted(set(resumed_services(unfinished_upgrade(config.directory))) - set(local))
+    if dropped:
+        raise InstallError(
+            f"This reinstall drops {', '.join(dropped)}, whose upgrade is unfinished; finish or undo the upgrade "
+            f"first. {notice}"
+        )
+
+
+def _skipped_unfinished_upgrade(directory: Path) -> InstallError:
+    """Return the error of `--skip-service-upgrade` given while an upgrade of the bundled services is unfinished."""
+    notice = unfinished_upgrade_notice(directory) or ""
+    return InstallError(f"--skip-service-upgrade can't skip an unfinished upgrade of the bundled services. {notice}")
+
+
+def _describe_service_upgrade(plan: UpgradePlan) -> None:
+    """Print what the reinstall does with the bundled services before it writes the new compose.yaml."""
+    header = "These bundled services are upgraded before the new compose.yaml is written:"
+    echo.info(describe_upgrade(plan, header, DF_SERVER_SNAPSHOT_DIRECTORY))
+
+
 def resolve(
     context: InstallContext,
     *,
@@ -637,6 +764,7 @@ def resolve(
     postgres_database_name: str = DF_POSTGRES_DB,
     postgres_username: str = "",
     postgres_password: str = "",
+    skip_service_upgrade: bool = False,
 ) -> InstallConfig:
     """Prompt the user for / apply CLI overrides to the remaining install values.
 
@@ -699,9 +827,13 @@ def resolve(
         postgres_database_name: Requested PostgreSQL database name.
         postgres_username: Requested PostgreSQL username.
         postgres_password: Requested PostgreSQL password.
+        skip_service_upgrade: On a reinstall, keep the images the bundled services run instead of upgrading them.
 
     Returns:
         InstallConfig: The fully-resolved installation configuration.
+
+    Raises:
+        InstallError: If the bundled services can't be upgraded, or kept, as asked; see `resolve_service_upgrade()`.
     """
     directory = context.directory
     original_env_content = context.original_env_content
@@ -875,7 +1007,7 @@ def resolve(
         force_provided_mode="nightshift_mode" in explicitly_provided,
     )
 
-    return InstallConfig(
+    config = InstallConfig(
         directory=directory,
         port=port,
         image=context.image,
@@ -899,7 +1031,11 @@ def resolve(
         keep_legacy_minio=keep_legacy_minio,
         legacy_minio_keep_confirmed=legacy_minio_keep_confirmed,
         bind_address=bind_address,
+        upgrade_bundled_services=not skip_service_upgrade,
     )
+    # Last: which bundled services stay local is known only once every service is decided.
+    resolve_service_upgrade(config)
+    return config
 
 
 # Backing services Nightshift needs before it starts, exactly like the server: its own boot
@@ -1068,6 +1204,84 @@ def _add_milvus_services(
             seaweedfs_s3_config_path.write_text(SEAWEEDFS_S3_CONFIG)
 
 
+def _upgrade_existing_services(config: InstallConfig) -> UpgradePlan | None:
+    """Upgrade the bundled services that already hold data, as `resolve()` decided; their plan, `None` if skipped.
+
+    Planned again from the files rather than taken from `resolve()`: a replayed config (`suite install --resume`)
+    may be stale, a finished upgrade plans nothing, and an unfinished one continues. Every service it touches is
+    left stopped, and so is DeepFellow Server: a reinstall starts nothing.
+
+    Raises:
+        InstallError: If the upgrade is refused, stops, or its images can't be pulled; or an unfinished upgrade would
+            be skipped.
+    """
+    if not config.upgrade_bundled_services:
+        if unfinished_upgrade(config.directory) is not None:
+            raise _skipped_unfinished_upgrade(config.directory)
+        return None
+    try:
+        plan = plan_service_upgrade(config.directory, local_bundled_services(config), include_mongo=False)
+        if not plan.changes:
+            return plan
+        check_space(plan, DF_SERVER_SNAPSHOT_DIRECTORY, snapshot_dir_option=False)
+        changed = upgrade_services(config.directory, plan, DF_SERVER_SNAPSHOT_DIRECTORY, leave_running=False)
+    except ServiceUpgradeError as exc:
+        raise InstallError(str(exc)) from exc
+    if not changed and plan.groups:
+        # The new compose.yaml would put the bundled images straight on the old data. Without data to upgrade (only
+        # re-pinned or empty services) the reinstall pulls the images itself.
+        raise InstallError(
+            "The images of the bundled services couldn't be pulled, so they can't be upgraded. Nothing was changed; "
+            "fix the cause and reinstall again, or pass --skip-service-upgrade to keep the images they run."
+        )
+    return plan
+
+
+def _use_bundled_images(services: dict[str, Any]) -> None:
+    """Give the bundled services the images this CLI bundles, whatever a stored config (suite state) says."""
+    for name, bundled in BUNDLED_SERVICES.items():
+        if name in services:
+            services[name]["image"] = bundled.path[-1]
+
+
+def _keep_installed_images(services: dict[str, Any], old_services: dict[str, Any], plan: UpgradePlan | None) -> None:
+    """Put back the images of the bundled services the reinstall doesn't upgrade.
+
+    Skipped (`plan` is `None`): every bundled service keeps the image it runs. Otherwise those the plan keeps (newer,
+    custom, or a version or data mount the upgrade can't handle) get the image it decided, e.g. pinned to its digest.
+    """
+    if plan is None:
+        for name in BUNDLED_SERVICES:
+            if name not in services or name not in old_services or not old_services[name].get("image"):
+                continue
+            image = str(old_services[name]["image"])
+            if image != services[name]["image"]:
+                services[name]["image"] = image
+                echo.warning(
+                    f"Kept {name} on {image} (--skip-service-upgrade); `deepfellow server update` offers its upgrade."
+                )
+        return
+    for service in plan.services:
+        if service.service in services and service.action in _KEPT_ACTIONS:
+            services[service.service]["image"] = service.final_image
+
+
+def _carry_over_milvus_mq_type(services: dict[str, Any], old_services: dict[str, Any]) -> None:
+    """Keep the message queue Milvus used: it can't switch it on existing data."""
+    if "milvus" not in services or "milvus" not in old_services:
+        return
+    old_environment = old_services["milvus"].get("environment") or []
+    if isinstance(old_environment, dict):
+        old_environment = [f"{key}={value}" for key, value in old_environment.items()]
+    old_entry = next((str(entry) for entry in old_environment if str(entry).startswith("MQ_TYPE=")), None)
+    environment = services["milvus"]["environment"]
+    if old_entry is None:
+        services["milvus"]["environment"] = [entry for entry in environment if not entry.startswith("MQ_TYPE=")]
+        echo.warning("The milvus service set no MQ_TYPE, so it still sets none: Milvus keeps its default queue.")
+        return
+    services["milvus"]["environment"] = [old_entry if entry.startswith("MQ_TYPE=") else entry for entry in environment]
+
+
 def _add_database(
     config: InstallConfig,
     shared_envs: list[str],
@@ -1090,7 +1304,8 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
     """Create the docker network, write the .env/compose files, and pull the image.
 
     Purely programmatic: no prompts, so it does not leave a half-configured
-    installation behind if an earlier phase (:func:`resolve`) was interrupted.
+    installation behind if an earlier phase (:func:`resolve`) was interrupted. On a reinstall, the bundled
+    services that hold data are first upgraded on the old files (see `_upgrade_existing_services()`).
 
     Args:
         config: The fully-resolved installation configuration.
@@ -1103,6 +1318,13 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
 
     # Create the network if needed
     ensure_network(config.docker_network)
+
+    # Before .env and compose.yaml are rewritten, which the upgrade still runs the old services with, and before the
+    # MinIO data is moved into SeaweedFS, which the upgrade backs up with Milvus.
+    upgrade_plan = _upgrade_existing_services(config)
+    old_services: dict[str, Any] = (
+        load_compose_file(config.directory / DOCKER_COMPOSE_CONFIG_FILENAME).get("services") or {}
+    )
 
     server_url = local_url(config.port, config.bind_address)
     previous_url = read_env_file_to_dict(config.directory / ".env").get("df_server_url")
@@ -1243,6 +1465,10 @@ def apply(config: InstallConfig, will_auto_start: bool = False) -> None:  # noqa
     if config.dev:
         expose_ports_to_host(services)
         echo.warning("Dev mode: internal service ports are exposed to the host. Do not use in production.")
+
+    _use_bundled_images(services)
+    _keep_installed_images(services, old_services, upgrade_plan)
+    _carry_over_milvus_mq_type(services, old_services)
 
     save_compose_file(
         {"services": services, "volumes": volumes, "networks": {config.docker_network: {"external": True}}},
@@ -1446,6 +1672,7 @@ def install(
     admin_name: str | None = None,
     admin_email: str | None = None,
     admin_password: str | None = None,
+    skip_service_upgrade: bool = False,
     explicitly_provided: Collection[str] = frozenset(),
 ) -> None:
     """Install DeepFellow Server with docker."""
@@ -1510,6 +1737,7 @@ def install(
         postgres_database_name=postgres_database_name,
         postgres_username=postgres_username,
         postgres_password=postgres_password,
+        skip_service_upgrade=skip_service_upgrade,
     )
 
     post_start_actions = context.resolved_template["post_start_actions"] if context.resolved_template else []

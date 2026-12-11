@@ -33,18 +33,24 @@ from deepfellow.common.defaults import (
     DF_SERVER_DIRECTORY,
     DF_SERVER_IMAGE_HUB,
     DF_SERVER_PORT,
+    DF_SERVER_SNAPSHOT_DIRECTORY,
     DOCKER_COMPOSE_CONFIG_FILENAME,
     DOCKER_COMPOSE_FALKORDB,
     DOCKER_COMPOSE_MILVUS,
     DOCKER_COMPOSE_NIGHTSHIFT,
+    DOCKER_COMPOSE_QDRANT,
     DOCKER_COMPOSE_RABBITMQ,
     DOCKER_COMPOSE_SERVER_RABBITMQ_ENVS,
+    FALKORDB_IMAGE,
     MILVUS_DATABASE_URL,
     MONGO_ENV_KEYS,
+    QDRANT_IMAGE,
+    RABBITMQ_IMAGE,
     SSL_CERT_FILE_ENV,
     VectorDBTypeChoice,
 )
 from deepfellow.common.docker import DockerError
+from deepfellow.common.docker import save_compose_file as write_compose_file
 from deepfellow.common.exceptions import DockerNetworkError, InstallError
 from deepfellow.common.state import state
 from deepfellow.server.install import app
@@ -63,27 +69,34 @@ from deepfellow.server.utils.install import (
     DatabaseOptions,
     InstallConfig,
     InstallContext,
+    _carry_over_milvus_mq_type,
     _get_nested_env_value,
     _is_json_object,
+    _keep_installed_images,
     _merge_template_config,
     _resolve_bind_address,
     _resolve_port,
+    _upgrade_existing_services,
+    _use_bundled_images,
     apply,
     build_nightshift_service,
     expose_ports_to_host,
     install,
+    local_bundled_services,
     mergeable_field_names,
     refuse_mongo_reinstall,
     resolve,
     resolve_database,
+    resolve_service_upgrade,
 )
 from deepfellow.server.utils.install import inspect as inspect_util
 from deepfellow.server.utils.minio_migration import MIGRATION_SKIPPED_LABEL, MIGRATION_SKIPPED_LABEL_CONFIRMED
+from deepfellow.server.utils.service_upgrade import Action, GroupPlan, ServicePlan, ServiceUpgradeError, UpgradePlan
 from deepfellow.server.utils.templates import BUILTIN_TEMPLATES, VALID_CONFIG_KEYS
 
 DF_SERVER_IMAGE = f"{DF_SERVER_IMAGE_HUB}:1.2.3"
 
-pytestmark = pytest.mark.usefixtures("_unversioned_cli")
+pytestmark = pytest.mark.usefixtures("_unversioned_cli", "no_service_upgrade")
 
 runner = CliRunner()
 
@@ -99,6 +112,16 @@ MOCK_RUN = mock.patch("deepfellow.server.utils.install.run")
 MOCK_SAVE_COMPOSE_FILE = mock.patch("deepfellow.server.utils.install.save_compose_file")
 MOCK_SAVE_ENV_FILE = mock.patch("deepfellow.server.utils.install.save_env_file")
 MOCK_GET_NEWEST_IMAGE_TAG = mock.patch("deepfellow.common.registry.get_newest_image_tag")
+
+
+@pytest.fixture
+def no_service_upgrade(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Every install test finds the bundled services up to date, no unfinished upgrade and no volume left behind."""
+    mocked = Mock(return_value=UpgradePlan())
+    monkeypatch.setattr("deepfellow.server.utils.install.plan_service_upgrade", mocked)
+    monkeypatch.setattr("deepfellow.server.utils.install.unfinished_upgrade", Mock(return_value=None))
+    monkeypatch.setattr("deepfellow.server.utils.install.added_service_volumes", Mock(return_value={}))
+    return mocked
 
 
 @pytest.fixture(autouse=True)
@@ -200,6 +223,7 @@ def install_kwargs(directory: Path) -> dict[str, Any]:
         "admin_name": None,
         "admin_email": None,
         "admin_password": None,
+        "skip_service_upgrade": False,
     }
 
 
@@ -5908,3 +5932,588 @@ def test_apply_external_postgres_adds_no_database_service(
     services = mock_save_compose.call_args[0][0]["services"]
     assert "postgres" not in services
     assert "mongo" not in services
+
+
+# --- bundled service upgrade on a reinstall ---
+
+_QDRANT_OLD_IMAGE = "qdrant/qdrant:v1.15"
+_QDRANT_UPGRADE_PLAN = UpgradePlan(
+    services=(
+        ServicePlan(
+            "qdrant",
+            Action.UPGRADE,
+            _QDRANT_OLD_IMAGE,
+            QDRANT_IMAGE,
+            steps=("qdrant/qdrant:v1.16.3", QDRANT_IMAGE),
+            original_image=_QDRANT_OLD_IMAGE,
+        ),
+    ),
+    groups=(GroupPlan("qdrant", ("qdrant",), {"qdrant_data": "server_qdrant_data"}),),
+)
+_UNFINISHED_QDRANT_RECORD = {
+    "backup_directory": "/backups/server-1",
+    "groups": {"qdrant": {"images": {"qdrant": _QDRANT_OLD_IMAGE}, "upgrading": ["qdrant"], "done": False}},
+}
+
+
+def _with_local_qdrant(config: InstallConfig) -> InstallConfig:
+    """Make `config` run a local Qdrant."""
+    config.is_vectordb_active = True
+    config.is_custom_vector_db_server = False
+    config.vectordb_type = "qdrant"
+    return config
+
+
+def _write_old_compose(directory: Path, services: dict[str, Any]) -> None:
+    """Write the compose.yaml a previous install left in `directory`."""
+    write_compose_file({"services": services}, directory / DOCKER_COMPOSE_CONFIG_FILENAME, quiet=True)
+
+
+@pytest.mark.parametrize(
+    ("vectordb", "falkordb", "rabbitmq", "expected"),
+    [
+        (None, False, False, frozenset()),
+        ("qdrant", False, False, frozenset({"qdrant"})),
+        ("milvus", False, False, frozenset({"etcd", "seaweedfs", "milvus"})),
+        ("custom", False, False, frozenset()),
+        (None, True, True, frozenset({"falkordb", "rabbitmq"})),
+    ],
+)
+def test_local_bundled_services_returns_the_services_the_install_runs(
+    vectordb: str | None, falkordb: bool, rabbitmq: bool, expected: frozenset[str], install_config: InstallConfig
+) -> None:
+    install_config.is_vectordb_active = vectordb is not None
+    install_config.is_custom_vector_db_server = vectordb == "custom"
+    install_config.vectordb_type = "milvus" if vectordb == "milvus" else "qdrant"
+    install_config.falkordb = FalkorDBConfig(envs={}, docker_compose=DOCKER_COMPOSE_FALKORDB if falkordb else {})
+    install_config.nightshift = NightshiftConfig(envs={}, docker_compose=DOCKER_COMPOSE_RABBITMQ if rabbitmq else {})
+
+    result = local_bundled_services(install_config)
+
+    assert result == expected
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_resolve_service_upgrade_describes_the_plan_and_checks_its_backup_fits(
+    mock_echo: Mock, mock_plan: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config)
+
+    resolve_service_upgrade(install_config)
+
+    assert mock_plan.call_args == mock.call(
+        install_config.directory, frozenset({"qdrant", "rabbitmq"}), include_mongo=False
+    )
+    assert mock_check_space.call_count == 1
+    assert mock_check_space.call_args == mock.call(
+        _QDRANT_UPGRADE_PLAN, DF_SERVER_SNAPSHOT_DIRECTORY, snapshot_dir_option=False
+    )
+    message = mock_echo.info.call_args.args[0]
+    assert "upgraded before the new compose.yaml is written" in message
+    assert "qdrant: v1.15 -> v1.19.2 (through v1.16.3)" in message
+    assert f"{DF_SERVER_SNAPSHOT_DIRECTORY.as_posix()}/service-backups" in message
+    assert "DeepFellow Server is stopped while they are upgraded." in message
+    assert "unfinished" not in message
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_resolve_service_upgrade_says_an_unfinished_upgrade_continues_and_a_repin_needs_no_backup(
+    mock_echo: Mock, mock_plan: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    mock_plan.return_value = UpgradePlan(
+        services=(ServicePlan("rabbitmq", Action.REPIN, "rabbitmq:4.3.6-management", RABBITMQ_IMAGE),),
+        record={"groups": {}},
+    )
+
+    resolve_service_upgrade(install_config)
+
+    message = mock_echo.info.call_args.args[0]
+    assert "rabbitmq: 4.3.6-management, re-pinned by digest (no data change)" in message
+    assert "An earlier upgrade of them is unfinished; it continues where it stopped." in message
+    assert "backed up" not in message
+    assert "stopped while" not in message
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_resolve_service_upgrade_warns_about_kept_services_without_describing_an_upgrade(
+    mock_echo: Mock, mock_plan: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    mock_plan.return_value = UpgradePlan(
+        services=(ServicePlan("rabbitmq", Action.CUSTOM, "rabbitmq:4.3.6", "rabbitmq:4.3.6", note="custom; kept."),),
+        warnings=("custom; kept.",),
+    )
+
+    resolve_service_upgrade(install_config)
+
+    assert mock_echo.warning.call_args_list == [mock.call("custom; kept.")]
+    assert mock_echo.info.call_count == 0
+    assert mock_check_space.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_resolve_service_upgrade_skipped_plans_nothing(
+    mock_plan: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    install_config.upgrade_bundled_services = False
+
+    resolve_service_upgrade(install_config)
+
+    assert mock_plan.call_count == 0
+    assert mock_check_space.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade_notice", return_value="See RESTORE.txt.")
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade", return_value=_UNFINISHED_QDRANT_RECORD)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_resolve_service_upgrade_refuses_to_skip_an_unfinished_upgrade(
+    mock_plan: Mock, mock_unfinished: Mock, mock_notice: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config).upgrade_bundled_services = False
+
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(install_config)
+
+    assert str(exc_info.value) == (
+        "--skip-service-upgrade can't skip an unfinished upgrade of the bundled services. See RESTORE.txt."
+    )
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade_notice", return_value="See RESTORE.txt.")
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade", return_value=_UNFINISHED_QDRANT_RECORD)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_resolve_service_upgrade_refuses_to_drop_a_service_whose_upgrade_is_unfinished(
+    mock_plan: Mock, mock_unfinished: Mock, mock_notice: Mock, install_config: InstallConfig
+) -> None:
+    install_config.is_vectordb_active = False
+
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(install_config)
+
+    assert str(exc_info.value) == (
+        "This reinstall drops qdrant, whose upgrade is unfinished; finish or undo the upgrade first. See RESTORE.txt."
+    )
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade", return_value=_UNFINISHED_QDRANT_RECORD)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_resolve_service_upgrade_continues_an_unfinished_upgrade_of_a_service_it_keeps(
+    mock_echo: Mock, mock_plan: Mock, mock_unfinished: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config)
+
+    resolve_service_upgrade(install_config)
+
+    assert mock_plan.call_count == 1
+    assert mock_check_space.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.install.added_service_volumes", return_value={"qdrant": "server_qdrant_data"})
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_resolve_service_upgrade_refuses_a_service_added_back_onto_an_existing_volume(
+    mock_plan: Mock, mock_added: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config).upgrade_bundled_services = False
+    _write_old_compose(install_config.directory, {"milvus": {"image": "milvusdb/milvus:v2.6.0"}})
+
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(install_config)
+
+    assert str(exc_info.value) == (
+        "This reinstall adds qdrant, whose Docker volume already exists (server_qdrant_data) although compose.yaml "
+        "doesn't run it, so the version of its data is unknown and the bundled version may not load it. Remove the "
+        "volume if its data isn't needed (`docker volume rm server_qdrant_data`), or reinstall keeping the current "
+        "choice of services. Nothing was changed."
+    )
+    assert mock_added.call_args == mock.call(
+        install_config.directory,
+        {"qdrant": DOCKER_COMPOSE_QDRANT["qdrant"], "rabbitmq": DOCKER_COMPOSE_RABBITMQ["rabbitmq"]},
+    )
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.added_service_volumes", return_value={"qdrant": "server_qdrant_data"})
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_resolve_service_upgrade_refuses_a_first_install_onto_the_volume_of_an_uninstalled_one(
+    mock_plan: Mock, mock_added: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config)
+
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(install_config)
+
+    assert str(exc_info.value) == (
+        "The Docker volume of qdrant already exists (server_qdrant_data), left by an earlier install in this "
+        "directory (`server uninstall` keeps the volumes), so the version of its data is unknown and the bundled "
+        "version may not load it. Remove the volume if its data isn't needed (`docker volume rm server_qdrant_data`), "
+        "or install into another directory, which gets new volumes. Nothing was changed."
+    )
+    assert mock_plan.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.added_service_volumes", side_effect=ServiceUpgradeError("no volume name"))
+def test_resolve_service_upgrade_translates_a_volume_check_failure(
+    mock_added: Mock, install_config: InstallConfig
+) -> None:
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(install_config)
+
+    assert str(exc_info.value) == "no volume name"
+
+
+@mock.patch("deepfellow.server.utils.install.check_space", side_effect=ServiceUpgradeError("Not enough space."))
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_resolve_service_upgrade_refuses_when_the_backup_does_not_fit(
+    mock_echo: Mock, mock_plan: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    with pytest.raises(InstallError) as exc_info:
+        resolve_service_upgrade(_with_local_qdrant(install_config))
+
+    assert str(exc_info.value) == "Not enough space."
+
+
+@mock.patch("deepfellow.server.utils.install.resolve_service_upgrade")
+@MOCK_CONFIGURE_OTEL
+@MOCK_CONFIGURE_VECTOR_DB
+@MOCK_CONFIGURE_INFRA
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_keeps_bundled_service_images_with_skip_service_upgrade(
+    mock_echo: Mock,
+    mock_configure_postgres: Mock,
+    mock_configure_infra: Mock,
+    mock_configure_vector_db: Mock,
+    mock_configure_otel: Mock,
+    mock_resolve_service_upgrade: Mock,
+    tmp_path: Path,
+) -> None:
+    configure_install_mocks(
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+    )
+    context = InstallContext(None, tmp_path, DF_SERVER_IMAGE, {}, "INFO", "{}")
+    kwargs = install_kwargs(tmp_path)
+    for key in ("directory", "force_install", "template", "admin_name", "admin_email", "admin_password", "image"):
+        del kwargs[key]
+    kwargs["skip_service_upgrade"] = True
+
+    config = resolve(context, **kwargs)
+
+    assert config.upgrade_bundled_services is False
+    assert mock_resolve_service_upgrade.call_count == 1
+    assert mock_resolve_service_upgrade.call_args == mock.call(config)
+
+
+@mock.patch("deepfellow.server.utils.install.apply")
+@mock.patch("deepfellow.server.utils.install.resolve")
+@mock.patch("deepfellow.server.utils.install.inspect")
+def test_install_passes_skip_service_upgrade_to_resolve(
+    mock_inspect: Mock, mock_resolve: Mock, mock_apply: Mock, tmp_path: Path
+) -> None:
+    mock_inspect.return_value.resolved_template = None
+    kwargs = install_kwargs(tmp_path)
+    kwargs["skip_service_upgrade"] = True
+
+    install(**kwargs)
+
+    assert mock_resolve.call_args.kwargs["skip_service_upgrade"] is True
+
+
+@mock.patch("deepfellow.server.install.set_default_server_directory")
+@mock.patch("deepfellow.server.install.install_util")
+def test_install_command_passes_skip_service_upgrade_flag(
+    mock_install_util: Mock, mock_set_default_server_directory: Mock, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["--directory", str(tmp_path), "--skip-service-upgrade"])
+
+    assert result.exit_code == 0, result.output
+    assert mock_install_util.call_args.kwargs["skip_service_upgrade"] is True
+
+
+@mock.patch("deepfellow.server.utils.install.upgrade_services")
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_upgrade_existing_services_skipped_returns_none(
+    mock_plan: Mock, mock_upgrade: Mock, install_config: InstallConfig
+) -> None:
+    install_config.upgrade_bundled_services = False
+
+    result = _upgrade_existing_services(install_config)
+
+    assert result is None
+    assert mock_plan.call_count == 0
+    assert mock_upgrade.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade_notice", return_value="See RESTORE.txt.")
+@mock.patch("deepfellow.server.utils.install.unfinished_upgrade", return_value=_UNFINISHED_QDRANT_RECORD)
+@mock.patch("deepfellow.server.utils.install.upgrade_services")
+def test_upgrade_existing_services_refuses_to_skip_an_unfinished_upgrade(
+    mock_upgrade: Mock, mock_unfinished: Mock, mock_notice: Mock, install_config: InstallConfig
+) -> None:
+    """A replayed config can't skip an upgrade that stopped after it was resolved."""
+    install_config.upgrade_bundled_services = False
+
+    with pytest.raises(InstallError) as exc_info:
+        _upgrade_existing_services(install_config)
+
+    assert "can't skip an unfinished upgrade" in str(exc_info.value)
+    assert mock_upgrade.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.upgrade_services")
+def test_upgrade_existing_services_without_changes_runs_nothing(
+    mock_upgrade: Mock, mock_check_space: Mock, install_config: InstallConfig, no_service_upgrade: Mock
+) -> None:
+    result = _upgrade_existing_services(install_config)
+
+    assert result == UpgradePlan()
+    assert mock_check_space.call_count == 0
+    assert mock_upgrade.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.upgrade_services", return_value=True)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+def test_upgrade_existing_services_plans_again_and_leaves_the_services_stopped(
+    mock_plan: Mock, mock_upgrade: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    _with_local_qdrant(install_config)
+
+    result = _upgrade_existing_services(install_config)
+
+    assert result == _QDRANT_UPGRADE_PLAN
+    assert mock_plan.call_args == mock.call(
+        install_config.directory, frozenset({"qdrant", "rabbitmq"}), include_mongo=False
+    )
+    assert mock_check_space.call_args == mock.call(
+        _QDRANT_UPGRADE_PLAN, DF_SERVER_SNAPSHOT_DIRECTORY, snapshot_dir_option=False
+    )
+    assert mock_upgrade.call_count == 1
+    assert mock_upgrade.call_args == mock.call(
+        install_config.directory, _QDRANT_UPGRADE_PLAN, DF_SERVER_SNAPSHOT_DIRECTORY, leave_running=False
+    )
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.upgrade_services", return_value=False)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+def test_upgrade_existing_services_refuses_when_the_images_could_not_be_pulled(
+    mock_plan: Mock, mock_upgrade: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    """The new compose.yaml would otherwise start the bundled images straight on the old data."""
+    with pytest.raises(InstallError) as exc_info:
+        _upgrade_existing_services(install_config)
+
+    assert str(exc_info.value) == (
+        "The images of the bundled services couldn't be pulled, so they can't be upgraded. Nothing was changed; fix "
+        "the cause and reinstall again, or pass --skip-service-upgrade to keep the images they run."
+    )
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.upgrade_services", return_value=False)
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade")
+def test_upgrade_existing_services_leaves_a_repin_whose_image_could_not_be_pulled_to_the_reinstall(
+    mock_plan: Mock, mock_upgrade: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    """No data is upgraded, so the reinstall may write the bundled image and pull it itself."""
+    plan = UpgradePlan(services=(ServicePlan("rabbitmq", Action.REPIN, "rabbitmq:4.3.6-management", RABBITMQ_IMAGE),))
+    mock_plan.return_value = plan
+
+    result = _upgrade_existing_services(install_config)
+
+    assert result == plan
+    assert mock_upgrade.call_count == 1
+
+
+@mock.patch("deepfellow.server.utils.install.check_space")
+@mock.patch("deepfellow.server.utils.install.upgrade_services", side_effect=ServiceUpgradeError("Upgrading stopped."))
+@mock.patch("deepfellow.server.utils.install.plan_service_upgrade", return_value=_QDRANT_UPGRADE_PLAN)
+def test_upgrade_existing_services_translates_an_upgrade_failure(
+    mock_plan: Mock, mock_upgrade: Mock, mock_check_space: Mock, install_config: InstallConfig
+) -> None:
+    with pytest.raises(InstallError) as exc_info:
+        _upgrade_existing_services(install_config)
+
+    assert str(exc_info.value) == "Upgrading stopped."
+    assert isinstance(exc_info.value.__cause__, ServiceUpgradeError)
+
+
+def test_use_bundled_images_replaces_a_stale_stored_image() -> None:
+    services = {
+        "falkordb": {"image": "falkordb/falkordb:v4.22.2@sha256:old"},
+        "rabbitmq": {"image": "rabbitmq:4.3.6-management"},
+        "server": {"image": "${DF_SERVER_IMAGE}"},
+    }
+
+    _use_bundled_images(services)
+
+    assert services == {
+        "falkordb": {"image": FALKORDB_IMAGE},
+        "rabbitmq": {"image": RABBITMQ_IMAGE},
+        "server": {"image": "${DF_SERVER_IMAGE}"},
+    }
+
+
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_keep_installed_images_skipped_keeps_every_installed_image(mock_echo: Mock) -> None:
+    services = {"qdrant": {"image": QDRANT_IMAGE}, "rabbitmq": {"image": RABBITMQ_IMAGE}, "falkordb": {"image": "x"}}
+    old_services = {"qdrant": {"image": _QDRANT_OLD_IMAGE}, "rabbitmq": {"image": RABBITMQ_IMAGE}, "server": {}}
+
+    _keep_installed_images(services, old_services, None)
+
+    assert services == {
+        "qdrant": {"image": _QDRANT_OLD_IMAGE},
+        "rabbitmq": {"image": RABBITMQ_IMAGE},
+        "falkordb": {"image": "x"},
+    }
+    assert mock_echo.warning.call_args_list == [
+        mock.call(
+            f"Kept qdrant on {_QDRANT_OLD_IMAGE} (--skip-service-upgrade); `deepfellow server update` offers its "
+            "upgrade."
+        )
+    ]
+
+
+def test_keep_installed_images_writes_the_image_the_plan_keeps() -> None:
+    pinned = "falkordb/falkordb:v4.30.0@sha256:abc"
+    services = {"falkordb": {"image": FALKORDB_IMAGE}, "rabbitmq": {"image": RABBITMQ_IMAGE}, "qdrant": {"image": "q"}}
+    plan = UpgradePlan(
+        services=(
+            ServicePlan("falkordb", Action.KEEP_NEWER, "falkordb/falkordb:v4.30.0", pinned),
+            ServicePlan("rabbitmq", Action.CUSTOM, "rabbitmq:4.3.6", "rabbitmq:4.3.6"),
+            ServicePlan("qdrant", Action.UPGRADE, _QDRANT_OLD_IMAGE, QDRANT_IMAGE),
+            ServicePlan("etcd", Action.UNSUPPORTED, "quay.io/coreos/etcd:v3.4", "quay.io/coreos/etcd:v3.4"),
+        )
+    )
+
+    _keep_installed_images(services, {}, plan)
+
+    assert services == {
+        "falkordb": {"image": pinned},
+        "rabbitmq": {"image": "rabbitmq:4.3.6"},
+        "qdrant": {"image": "q"},
+    }
+
+
+@pytest.mark.parametrize(
+    "old_environment",
+    [["MQ_TYPE=rocksmq", "OTHER=1"], {"MQ_TYPE": "rocksmq"}],
+)
+def test_carry_over_milvus_mq_type_keeps_the_installed_queue(old_environment: Any) -> None:
+    services = {"milvus": {"environment": ["ETCD_ENDPOINTS=etcd:2379", "MQ_TYPE=woodpecker"]}}
+
+    _carry_over_milvus_mq_type(services, {"milvus": {"environment": old_environment}})
+
+    assert services["milvus"]["environment"] == ["ETCD_ENDPOINTS=etcd:2379", "MQ_TYPE=rocksmq"]
+
+
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_carry_over_milvus_mq_type_sets_none_when_the_installed_milvus_set_none(mock_echo: Mock) -> None:
+    services = {"milvus": {"environment": ["ETCD_ENDPOINTS=etcd:2379", "MQ_TYPE=woodpecker"]}}
+
+    _carry_over_milvus_mq_type(services, {"milvus": {"image": "milvusdb/milvus:v2.6.2"}})
+
+    assert services["milvus"]["environment"] == ["ETCD_ENDPOINTS=etcd:2379"]
+    assert mock_echo.warning.call_count == 1
+
+
+def test_carry_over_milvus_mq_type_without_an_installed_milvus_keeps_the_default() -> None:
+    services = {"milvus": {"environment": ["MQ_TYPE=woodpecker"]}}
+
+    _carry_over_milvus_mq_type(services, {"qdrant": {"image": _QDRANT_OLD_IMAGE}})
+
+    assert services["milvus"]["environment"] == ["MQ_TYPE=woodpecker"]
+
+
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.migrate_minio_data_to_seaweedfs")
+@mock.patch("deepfellow.server.utils.install.ensure_legacy_minio_not_running")
+@mock.patch("deepfellow.server.utils.install.find_legacy_minio_service", return_value=_OLD_MINIO_SERVICE)
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install._upgrade_existing_services", return_value=None)
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_upgrades_the_services_before_env_compose_and_the_minio_migration(
+    mock_echo: Mock,
+    mock_ensure_network: Mock,
+    mock_upgrade: Mock,
+    mock_save_env: Mock,
+    mock_find_legacy: Mock,
+    mock_ensure_not_running: Mock,
+    mock_migrate: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    install_config: InstallConfig,
+) -> None:
+    install_config.is_vectordb_active = True
+    install_config.vectordb_type = "milvus"
+    manager = Mock()
+    for name, mocked in (
+        ("ensure_network", mock_ensure_network),
+        ("upgrade", mock_upgrade),
+        ("save_env", mock_save_env),
+        ("migrate", mock_migrate),
+        ("save_compose", mock_save_compose),
+    ):
+        manager.attach_mock(mocked, name)
+
+    apply(install_config)
+
+    called = [name for name, *_ in manager.mock_calls if name in ("ensure_network", "upgrade", "save_env", "migrate")]
+    assert called == ["ensure_network", "upgrade", "save_env", "migrate"]
+    assert [name for name, *_ in manager.mock_calls][-1] == "save_compose"
+    assert mock_upgrade.call_args == mock.call(install_config)
+
+
+@mock.patch("deepfellow.server.utils.install.run")
+@mock.patch("deepfellow.server.utils.install.save_compose_file")
+@mock.patch("deepfellow.server.utils.install.add_network_to_service")
+@mock.patch("deepfellow.server.utils.install.ensure_network")
+@mock.patch("deepfellow.server.utils.install.save_env_file")
+@mock.patch("deepfellow.server.utils.install.echo")
+def test_apply_skipped_upgrade_keeps_the_installed_images_and_milvus_queue(
+    mock_echo: Mock,
+    mock_save_env: Mock,
+    mock_ensure_network: Mock,
+    mock_add_network: Mock,
+    mock_save_compose: Mock,
+    mock_run: Mock,
+    install_config: InstallConfig,
+) -> None:
+    install_config.is_vectordb_active = True
+    install_config.vectordb_type = "milvus"
+    install_config.upgrade_bundled_services = False
+    install_config.falkordb = FalkorDBConfig(
+        envs={}, docker_compose={"falkordb": {**DOCKER_COMPOSE_FALKORDB["falkordb"], "image": "stale"}}
+    )
+    _write_old_compose(
+        install_config.directory,
+        {
+            "milvus": {"image": "milvusdb/milvus:v2.6.2", "environment": ["MQ_TYPE=rocksmq"]},
+            "etcd": {"image": "quay.io/coreos/etcd:v3.5.18"},
+            "rabbitmq": {"image": "rabbitmq:4.3.6-management"},
+        },
+    )
+
+    apply(install_config)
+
+    services = mock_save_compose.call_args[0][0]["services"]
+    assert services["milvus"]["image"] == "milvusdb/milvus:v2.6.2"
+    assert "MQ_TYPE=rocksmq" in services["milvus"]["environment"]
+    assert services["etcd"]["image"] == "quay.io/coreos/etcd:v3.5.18"
+    assert services["seaweedfs"]["image"] == DOCKER_COMPOSE_MILVUS["seaweedfs"]["image"]
+    assert services["rabbitmq"]["image"] == "rabbitmq:4.3.6-management"
+    assert services["falkordb"]["image"] == FALKORDB_IMAGE

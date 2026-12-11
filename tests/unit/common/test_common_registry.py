@@ -9,13 +9,17 @@ import pytest
 import typer
 
 from deepfellow.common.registry import (
+    ImageRef,
     _parse_tag,
     assert_cli_compatible,
     assert_not_downgrade,
+    compare_versions,
     get_newest_image_tag,
     image_tag,
     list_image_tags,
     newest_semver_tag,
+    parse_image,
+    parse_version,
     resolve_install_image,
     split_release_tag,
     warn_version_check_skipped,
@@ -366,6 +370,77 @@ def test_image_tag_reads_tag_of_last_path_segment(image: str, expected: str | No
     assert result == expected
 
 
+# --- parse_image ---
+
+_DIGEST = "sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46"
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        pytest.param("qdrant/qdrant:v1.15", ImageRef("qdrant/qdrant", "v1.15", (1, 15), "", None), id="two-part-v-tag"),
+        pytest.param("mongo:8", ImageRef("mongo", "8", (8,), "", None), id="one-part-tag"),
+        pytest.param(
+            "chrislusf/seaweedfs:3.97", ImageRef("chrislusf/seaweedfs", "3.97", (3, 97), "", None), id="two-part-tag"
+        ),
+        pytest.param(
+            "milvusdb/milvus:v2.6.2", ImageRef("milvusdb/milvus", "v2.6.2", (2, 6, 2), "", None), id="three-part-tag"
+        ),
+        pytest.param(
+            f"rabbitmq:4.3.6-management@{_DIGEST}",
+            ImageRef("rabbitmq", "4.3.6-management", (4, 3, 6), "-management", _DIGEST),
+            id="suffix-and-digest",
+        ),
+        pytest.param(
+            "chrislusf/seaweedfs:3.97_large_disk",
+            ImageRef("chrislusf/seaweedfs", "3.97_large_disk", (3, 97), "_large_disk", None),
+            id="underscore-suffix",
+        ),
+        pytest.param(
+            "minio/minio:RELEASE.2023-03-20T20-16-18Z",
+            ImageRef("minio/minio", "RELEASE.2023-03-20T20-16-18Z", None, "", None),
+            id="minio-release-tag-has-no-version",
+        ),
+        pytest.param("mongo:latest", ImageRef("mongo", "latest", None, "", None), id="latest-has-no-version"),
+        pytest.param("1.2.3.4", ImageRef("1.2.3.4", None, None, "", None), id="no-tag"),
+        pytest.param("image:1.2.3.4", ImageRef("image", "1.2.3.4", None, "", None), id="four-part-version-refused"),
+        pytest.param(f"qdrant/qdrant@{_DIGEST}", ImageRef("qdrant/qdrant", None, None, "", _DIGEST), id="digest-only"),
+        pytest.param("image:", ImageRef("image", None, None, "", None), id="empty-tag"),
+        pytest.param(
+            "registry:5000/df/infra:1.2.3",
+            ImageRef("registry:5000/df/infra", "1.2.3", (1, 2, 3), "", None),
+            id="registry-port-and-tag",
+        ),
+        pytest.param(
+            "registry:5000/df/infra", ImageRef("registry:5000/df/infra", None, None, "", None), id="registry-port"
+        ),
+        pytest.param(
+            "docker.io/library/mongo:8.2.7", ImageRef("mongo", "8.2.7", (8, 2, 7), "", None), id="docker-io-library"
+        ),
+        pytest.param(
+            "index.docker.io/qdrant/qdrant:v1.15",
+            ImageRef("qdrant/qdrant", "v1.15", (1, 15), "", None),
+            id="index-docker-io",
+        ),
+        pytest.param("library/mongo:8", ImageRef("mongo", "8", (8,), "", None), id="library-prefix"),
+        pytest.param(
+            "ghcr.io/library/mongo:8", ImageRef("ghcr.io/library/mongo", "8", (8,), "", None), id="other-registry"
+        ),
+        pytest.param(
+            "localhost/library/mongo:8",
+            ImageRef("localhost/library/mongo", "8", (8,), "", None),
+            id="localhost-registry",
+        ),
+        pytest.param("${DF_SERVER_IMAGE}", ImageRef("${DF_SERVER_IMAGE}", None, None, "", None), id="variable"),
+        pytest.param("", ImageRef("", None, None, "", None), id="empty"),
+    ],
+)
+def test_parse_image_splits_reference(image: str, expected: ImageRef) -> None:
+    result = parse_image(image)
+
+    assert result == expected
+
+
 @mock.patch("deepfellow.common.version.cli_version")
 def test_compatible_tags_resolves_cli_version_once(mock_cli_version: Mock) -> None:
     mock_cli_version.return_value = "1.4.2"
@@ -505,3 +580,31 @@ def test_resolve_install_image_server_local_image_error_names_component_and_call
     assert message.startswith("Server: `--server-local-image` needs an explicit image tag")
     assert "`--server-image <name>:<tag>`" in message
     assert "--infra" not in message
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("8.2.3", (8, 2, 3)), ("v1.19.2", (1, 19, 2)), (" 4.22.6\n", (4, 22, 6)), ("1.15.2-rc1", (1, 15, 2)), ("x", None)],
+)
+def test_parse_version_reads_the_numbers_a_version_starts_with(text: str, expected: tuple[int, ...] | None) -> None:
+    result = parse_version(text)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "other", "expected"),
+    [
+        ((1, 15), (1, 16, 3), -1),
+        ((1, 19, 2), (1, 19, 2), 0),
+        ((1, 19, 3), (1, 19, 2), 1),
+        ((0, 37), (0, 37, 0), None),
+        ((1, 15), (1, 15, 2), None),
+    ],
+)
+def test_compare_versions_treats_a_shorter_version_as_any_of_its_patches(
+    version: tuple[int, ...], other: tuple[int, ...], expected: int | None
+) -> None:
+    result = compare_versions(version, other)
+
+    assert result == expected

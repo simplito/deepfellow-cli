@@ -91,6 +91,7 @@ _EXPLICITLY_PROVIDED_FIELDS = frozenset(
         "rabbitmq_username",
         "rabbitmq_password",
         "otel_local",
+        "skip_service_upgrade",
         "workspace_directory",
         "workspace_port",
         "workspace_bind_address",
@@ -241,6 +242,15 @@ def install(
     rabbitmq_username: str = typer.Option("", help="Username for RabbitMQ authentication"),
     rabbitmq_password: str = typer.Option("", help="Password for RabbitMQ authentication"),
     otel_local: bool = typer.Option(False, "--otel-local", help="Install a local debug-only OpenTelemetry collector."),
+    skip_service_upgrade: bool = typer.Option(
+        False,
+        "--skip-service-upgrade",
+        help=(
+            "On a reinstall of DeepFellow Server: keep the images its bundled services (Qdrant, Milvus, FalkorDB, "
+            "RabbitMQ) run now. Without it, those that hold data are upgraded to the versions this CLI bundles, "
+            "backed up first. An unfinished upgrade can't be skipped."
+        ),
+    ),
     allow_rootful: bool = typer.Option(False, help="Allow rootful Docker without asking user for permission"),
     workspace_directory: Path = typer.Option(
         DF_WORKSPACE_DIRECTORY,
@@ -446,6 +456,7 @@ def install(
             rabbitmq_username=rabbitmq_username,
             rabbitmq_password=rabbitmq_password,
             otel_local=otel_local,
+            skip_service_upgrade=skip_service_upgrade,
             allow_rootful=allow_rootful,
             explicitly_provided=explicitly_provided,
             workspace_directory=workspace_directory,

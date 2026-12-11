@@ -4,6 +4,7 @@
 """Shared Docker image registry utilities."""
 
 import re
+from dataclasses import dataclass
 
 import httpx
 import typer
@@ -156,6 +157,97 @@ def image_tag(image: str) -> str | None:
     last_segment = image.partition("@")[0].rpartition("/")[2]
     name, separator, tag = last_segment.partition(":")
     return tag if name and separator and tag else None
+
+
+@dataclass(frozen=True)
+class ImageRef:
+    """An image reference split into its parts, as `parse_image` reads it.
+
+    Attributes:
+        repository: Image name without tag or digest; Docker Hub's `docker.io/` and `library/` prefixes are dropped.
+        tag: The tag, `None` when the reference has none.
+        version: One to three numbers read from the tag (`v1.15` is `(1, 15)`, `8` is `(8,)`), `None` if it has none.
+        suffix: What follows the version in the tag, e.g. `-management`; empty for a plain version.
+        digest: E.g. `sha256:...`, `None` when the reference has none.
+    """
+
+    repository: str
+    tag: str | None
+    version: tuple[int, ...] | None
+    suffix: str
+    digest: str | None
+
+
+# Lenient on purpose: images of earlier installs use short tags (`v1.15`, `8`) that `split_release_tag` refuses.
+_IMAGE_VERSION_PATTERN = re.compile(r"v?(\d+(?:\.\d+){0,2})([-_][\w.-]*)?")
+_VERSION_PATTERN = re.compile(r"v?(\d+(?:\.\d+)*)")
+_DOCKER_HUB_REGISTRIES = ("docker.io/", "index.docker.io/", "registry-1.docker.io/")
+
+
+def parse_image(image: str) -> ImageRef:
+    """Split an image reference into repository, tag, version, suffix and digest; never raises.
+
+    Docker Hub's prefixes are dropped, so `docker.io/library/mongo:8` and `mongo:8` have the same repository. A tag
+    that doesn't start with a version (`latest`, MinIO's `RELEASE.2023-...`) has no version and no suffix.
+
+    Args:
+        image: Image reference, e.g. `qdrant/qdrant:v1.15` or `rabbitmq:4.3.6-management@sha256:...`.
+
+    Returns:
+        The parts of the reference.
+    """
+    name, _, digest = image.partition("@")
+    tag = image_tag(image)
+    # The tag is in the last path segment only; a `:` before it is the port of a registry.
+    path, separator, last_segment = name.rpartition("/")
+    repository = path + separator + last_segment.partition(":")[0]
+    for registry in _DOCKER_HUB_REGISTRIES:
+        if repository.startswith(registry):
+            repository = repository.removeprefix(registry)
+            break
+    # Only Docker Hub has official images under `library/`; another registry's `library/` is a real path.
+    first_segment = repository.partition("/")[0]
+    if "/" in repository and not ("." in first_segment or ":" in first_segment or first_segment == "localhost"):
+        repository = repository.removeprefix("library/")
+
+    match = _IMAGE_VERSION_PATTERN.fullmatch(tag) if tag else None
+    version = parse_version(match[1]) if match else None
+    suffix = (match[2] or "") if match else ""
+    return ImageRef(repository=repository, tag=tag, version=version, suffix=suffix, digest=digest or None)
+
+
+def parse_version(text: str) -> tuple[int, ...] | None:
+    """Return the numbers a version starts with (`v1.15.2-rc1` is `(1, 15, 2)`), `None` when it doesn't start with one.
+
+    Args:
+        text: A version, e.g. `8.2.3` or a service's own report of it.
+
+    Returns:
+        The numbers of the version.
+    """
+    match = _VERSION_PATTERN.match(text.strip())
+    return tuple(int(part) for part in match[1].split(".")) if match else None
+
+
+def compare_versions(version: tuple[int, ...], other: tuple[int, ...]) -> int | None:
+    """Compare two versions: -1 older, 0 the same, 1 newer; `None` when a shorter one can't tell (`1.19` and 1.19.2).
+
+    A version with fewer parts stands for any of its patches, so `1.15` is older than 1.16.3 but undecided against
+    1.15.2.
+
+    Args:
+        version: The version to compare.
+        other: The version to compare it with.
+
+    Returns:
+        How `version` compares with `other`.
+    """
+    length = min(len(version), len(other))
+    if len(version) != len(other) and version[:length] == other[:length]:
+        return None
+    padded = max(len(version), len(other))
+    left, right = version + (0,) * (padded - len(version)), other + (0,) * (padded - len(other))
+    return (left > right) - (left < right)
 
 
 def warn_version_check_skipped() -> None:

@@ -18,6 +18,7 @@ from deepfellow.common.state import state
 from deepfellow.common.system import (
     SudoRemoveError,
     check_service_directory,
+    interrupt_on_termination,
     is_command_available,
     rmtree,
     run,
@@ -401,3 +402,21 @@ def test_run_teed_kills_the_command_when_interrupted(mock_stdout: Mock, mock_kil
 def test_run_teed_raises_when_the_command_does_not_start(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         run_teed([str(tmp_path / "missing")], tmp_path / "report.txt")
+
+
+def test_interrupt_on_termination_turns_sigterm_into_keyboard_interrupt_and_restores_handler() -> None:
+    handler_before = signal.getsignal(signal.SIGTERM)
+
+    with pytest.raises(KeyboardInterrupt), interrupt_on_termination():
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    assert signal.getsignal(signal.SIGTERM) == handler_before
+
+
+def test_interrupt_on_termination_turns_sighup_into_keyboard_interrupt_and_restores_handler() -> None:
+    handler_before = signal.getsignal(signal.SIGHUP)
+
+    with pytest.raises(KeyboardInterrupt), interrupt_on_termination():
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    assert signal.getsignal(signal.SIGHUP) == handler_before

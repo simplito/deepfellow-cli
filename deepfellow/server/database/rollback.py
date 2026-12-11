@@ -11,7 +11,7 @@ from deepfellow.common.defaults import DB_BACKEND_POSTGRES
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import reraise_if_debug
 from deepfellow.common.install import assert_docker
-from deepfellow.server.utils.docker import start_server
+from deepfellow.server.utils.docker import refuse_while_service_upgrade_unfinished, start_server
 from deepfellow.server.utils.options import directory_option
 from deepfellow.server.utils.postgres_migration import (
     MONGO_ROLLBACK_ENV,
@@ -40,6 +40,8 @@ def rollback_database(directory: Path, *, discard_postgres_writes: bool = False)
     Raises:
         typer.Exit: If there is nothing to roll back, the operator declines, or the switch fails.
     """
+    # Before anything is changed: its end starts DeepFellow Server, on services that may be half-upgraded.
+    refuse_while_service_upgrade_unfinished(directory, "The install can't go back to MongoDB. Nothing was changed.")
     backend = get_db_backend(directory)
     if backend != DB_BACKEND_POSTGRES or not has_mongo_rollback(directory):
         echo.error(

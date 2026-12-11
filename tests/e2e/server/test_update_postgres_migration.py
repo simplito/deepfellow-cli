@@ -8,6 +8,8 @@ PostgreSQL-only image (0.43 on) the update moves the data itself, after `prepare
 MongoDB (0.42) the data is moved right after the update. See `conftest.py` for what the tests need.
 """
 
+import os
+
 import pytest
 
 from deepfellow.common.defaults import MONGO_ROLLBACK_ENV
@@ -15,9 +17,16 @@ from deepfellow.common.defaults import MONGO_ROLLBACK_ENV
 from .conftest import (
     MONGO_SERVER_IMAGE_042,
     OLD_SERVER_IMAGE,
+    TARGET_IMAGE_ENV_NAME,
     MongoInstall,
     TargetImage,
     output,
+)
+
+# Skipped before any fixture runs, so a run of the other e2e tests doesn't start a sandbox for these.
+pytestmark = pytest.mark.skipif(
+    not os.environ.get(TARGET_IMAGE_ENV_NAME),
+    reason=f"set {TARGET_IMAGE_ENV_NAME} to the Server image to update to, with a tag, to run this test",
 )
 
 CUTOVER_STEP = "Copying the data to PostgreSQL (cutover)"

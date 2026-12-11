@@ -9,10 +9,10 @@ from pathlib import Path
 import typer
 
 from deepfellow.common.defaults import DB_BACKEND_POSTGRES
+from deepfellow.common.disk import format_size
 from deepfellow.common.docker import resolve_compose_volume_name
 from deepfellow.common.echo import echo
 from deepfellow.common.install import assert_docker
-from deepfellow.server.database.migrate import format_size
 from deepfellow.server.utils.options import directory_option
 from deepfellow.server.utils.postgres_migration import (
     MONGO_ROLLBACK_ENV,

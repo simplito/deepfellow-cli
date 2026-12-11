@@ -3,13 +3,9 @@
 
 """Server database migrate typer command, and the migration steps `server update` runs too."""
 
-import shutil
-import signal
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import FrameType
 
 import typer
 
@@ -23,13 +19,14 @@ from deepfellow.common.defaults import (
     DF_SERVER_SNAPSHOT_DIRECTORY,
     DOCKER_COMPOSE_CONFIG_FILENAME,
 )
+from deepfellow.common.disk import format_size, free_space
 from deepfellow.common.docker import load_compose_file
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import DockerNetworkError, reraise_if_debug
 from deepfellow.common.install import assert_docker
 from deepfellow.common.state import state
-from deepfellow.common.system import run
-from deepfellow.server.utils.docker import start_server
+from deepfellow.common.system import interrupt_on_termination, run
+from deepfellow.server.utils.docker import refuse_while_service_upgrade_unfinished, start_server
 from deepfellow.server.utils.mongo_migration import is_legacy_mongo_install
 from deepfellow.server.utils.options import directory_option
 from deepfellow.server.utils.postgres_migration import (
@@ -87,7 +84,6 @@ NOT_EMPTY_ADVICE = (
 )
 # The snapshot and its check in a temporary MongoDB each take about the size of the data.
 SNAPSHOT_SPACE_FACTOR = 2
-_SIZE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
 
 
 @dataclass
@@ -108,24 +104,6 @@ class MigrationOptions:
     # The operator agreed to the wipe at the prompt, for the database an earlier cutover wrote to (not --wipe-postgres):
     # if PostgreSQL turns out to be another database (an external one's prompt), nothing is wiped.
     wipe_asked: bool = False
-
-
-def format_size(size: int) -> str:
-    """Return `size` bytes in a human-readable unit, e.g. `1.5 GiB`."""
-    value = float(size)
-    index = 0
-    while value >= 1024 and index < len(_SIZE_UNITS) - 1:
-        value /= 1024
-        index += 1
-    return f"{size} B" if index == 0 else f"{value:.1f} {_SIZE_UNITS[index]}"
-
-
-def _free_space(directory: Path) -> int:
-    """Return the free disk space where `directory` is, or would be created, in bytes."""
-    existing = directory
-    while not existing.exists() and existing != existing.parent:
-        existing = existing.parent
-    return shutil.disk_usage(existing).free
 
 
 @dataclass(frozen=True)
@@ -152,7 +130,7 @@ def snapshot_space(directory: Path, snapshot_dir: Path) -> SnapshotSpace:
     Raises:
         MigrationError: If the MongoDB data size can't be found out.
     """
-    return SnapshotSpace(data_size=mongo_data_size(directory), free=_free_space(snapshot_dir))
+    return SnapshotSpace(data_size=mongo_data_size(directory), free=free_space(snapshot_dir))
 
 
 def not_enough_space_message(snapshot_dir: Path, missing: int) -> str:
@@ -314,25 +292,6 @@ def _report_failed_step(exc: BaseException, options: MigrationOptions) -> None:
             echo.info(advice)
 
 
-@contextmanager
-def _interrupt_on_termination() -> Iterator[None]:
-    """Turn SIGTERM and SIGHUP (e.g. a closed SSH session) into `KeyboardInterrupt` while the block runs.
-
-    So a migration stopped that way takes back what it added, like one stopped with Ctrl-C.
-    """
-
-    def interrupt(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
-        raise KeyboardInterrupt
-
-    signums = [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
-    previous = {signum: signal.signal(signum, interrupt) for signum in signums}
-    try:
-        yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-
-
 class _Migration:
     """The steps of one migration, and taking back what they did when one fails."""
 
@@ -345,6 +304,7 @@ class _Migration:
         new_image: str,
         pull: bool,
         finish: Callable[[Path], None],
+        server_stopped: bool = False,
     ) -> None:
         self.directory = directory
         self.options = options
@@ -355,7 +315,7 @@ class _Migration:
         self.previous_image = pre_migration_image(directory)
         self.image_pinned = False
         self.added_local_postgres = False
-        self.server_stopped = False
+        self.server_stopped = server_stopped
         self.source_prepared = False
         self.cutover_started = False
         self.archive: Path | None = None
@@ -462,7 +422,7 @@ class _Migration:
         steps = self.steps()
         total = len(steps) + 1
         try:
-            with _interrupt_on_termination():
+            with interrupt_on_termination():
                 for number, (title, action) in enumerate(steps, start=1):
                     echo.info(f"[{number}/{total}] {title}")
                     action()
@@ -569,6 +529,7 @@ def run_migration(
     new_image: str = "",
     pull: bool = True,
     finish: Callable[[Path], None] | None = None,
+    server_stopped: bool = False,
 ) -> None:
     """Move a MongoDB install to PostgreSQL, step by step: snapshot, dry run, cutover, then PostgreSQL only.
 
@@ -583,12 +544,22 @@ def run_migration(
         new_image: Pin this image first (`server update`); a failure pins the previous one again.
         pull: Pull `new_image` for the install's services after pinning it (not for a local image).
         finish: Starts the install once it is on PostgreSQL; `start_server()` by default.
+        server_stopped: Whether the caller stopped the running server already, so a failure before the migration
+            stops it starts it again too.
 
     Raises:
         typer.Exit: If a step fails or is interrupted.
         typer.BadParameter: If a PostgreSQL option is refused.
     """
-    _Migration(directory, options, prepare=prepare, new_image=new_image, pull=pull, finish=finish or start_server).run()
+    _Migration(
+        directory,
+        options,
+        prepare=prepare,
+        new_image=new_image,
+        pull=pull,
+        finish=finish or start_server,
+        server_stopped=server_stopped,
+    ).run()
 
 
 def migrate_database(
@@ -624,6 +595,8 @@ def migrate_database(
     Raises:
         typer.Exit: If the install can't be migrated, the operator declines, or a step fails.
     """
+    # Before anything is changed: the migration starts MongoDB, and its end starts DeepFellow Server.
+    refuse_while_service_upgrade_unfinished(directory, "The data can't be moved to PostgreSQL. Nothing was changed.")
     try:
         prepare = _check_can_migrate(directory)
         preflight(directory, snapshot_dir)

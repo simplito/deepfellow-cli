@@ -9,12 +9,12 @@ from pathlib import Path
 import typer
 
 from deepfellow.common.defaults import DB_BACKEND_MONGO, DF_SERVER_SNAPSHOT_DIRECTORY
+from deepfellow.common.disk import format_size
 from deepfellow.common.docker import get_docker_network
 from deepfellow.common.echo import echo
 from deepfellow.common.install import assert_docker
 from deepfellow.server.database.migrate import (
     UNMAPPABLE_ADVICE,
-    format_size,
     not_enough_space_message,
     snapshot_space,
 )

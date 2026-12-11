@@ -8,9 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `server update` and `deepfellow update` upgrade the bundled services to the CLI's versions, backed up and checked; `--skip-service-upgrade` skips it
+- A reinstall upgrades the bundled services holding data before rewriting `compose.yaml`
+- An interrupted upgrade of the bundled services continues on the next update; `RESTORE.txt` says how to undo it
+
 ### Changed
 
+- Bundled FalkorDB is 4.22.6
+- `server install` refuses to start the bundled services on Docker volumes kept by `server uninstall`
+
 ### Fixed
+
+- A reinstall no longer starts Qdrant 1.19 on older Qdrant data
 
 ### Removed
 

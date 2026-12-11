@@ -26,6 +26,7 @@ from deepfellow.common.docker import (
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import reraise_if_debug
 from deepfellow.common.system import run
+from deepfellow.server.utils.service_upgrade import unfinished_upgrade_notice
 from deepfellow.server.utils.time import is_within_shift_window
 
 MONGO_AUTH_FAILURE_SIGNATURES = ("OperationFailure", "Authentication failed")
@@ -179,13 +180,33 @@ def reconcile_nightshift_running_state(directory: Path, server_wait_seconds: flo
         stop_nightshift(directory)
 
 
+def refuse_while_service_upgrade_unfinished(directory: Path, reason: str = "") -> None:
+    """Exit when an upgrade of the bundled services is unfinished: starting the install would run half-upgraded data.
+
+    Args:
+        directory: The server install directory.
+        reason: Why the command can't go on, said before what to do about the upgrade.
+
+    Raises:
+        typer.Exit: If the upgrade's record is in the install directory.
+    """
+    notice = unfinished_upgrade_notice(directory)
+    if notice is not None:
+        echo.error(f"{reason} {notice}".strip())
+        raise typer.Exit(1)
+
+
 def start_server(directory: Path) -> None:
     """Ensure network and start server.
 
     In shift mode, outside Nightshift's configured hours, the worker is kept at zero replicas
     (`--scale nightshift=0`) instead of being started and then stopped back down - the systemd
     timer takes over from its next scheduled transition onward.
+
+    Refused while an upgrade of the bundled services is unfinished; every command that starts the install comes
+    through here.
     """
+    refuse_while_service_upgrade_unfinished(directory)
     ensure_network(get_docker_network(directory))
     cmd = ["docker", "compose", "up", "-d", "--wait", "--remove-orphans"]
     if _nightshift_should_stay_down(directory):

@@ -6,8 +6,9 @@ from unittest import mock
 from unittest.mock import Mock
 
 from deepfellow.common.config import read_env_file, save_env_file
+from deepfellow.common.defaults import SERVICE_UPGRADE_RECORD
 from deepfellow.common.state import state
-from deepfellow.server.uninstall import _keep_database_volume_credentials, uninstall
+from deepfellow.server.uninstall import _keep_database_volume_credentials, _warn_unfinished_service_upgrade, uninstall
 from deepfellow.server.utils.postgres_migration import MONGO_ROLLBACK_ENV, POSTGRES_ROLLBACK_ENV
 
 
@@ -341,4 +342,24 @@ def test_keep_database_volume_credentials_skips_external_databases(
 
     assert not snapshots.exists()
     assert mock_resolve_volume.call_count == 0
+    assert mock_echo.warning.call_count == 0
+
+
+@mock.patch("deepfellow.server.uninstall.echo")
+def test_warn_unfinished_service_upgrade_points_at_the_backup_kept(mock_echo: Mock, tmp_path: Path) -> None:
+    (tmp_path / SERVICE_UPGRADE_RECORD).write_text('{"backup_directory": "/backups/server-1", "groups": {}}')
+
+    _warn_unfinished_service_upgrade(tmp_path)
+
+    assert mock_echo.warning.call_args == mock.call(
+        "The upgrade of the bundled services of this install is unfinished: their Docker volumes, which uninstalling "
+        "keeps, may hold half-upgraded data, and an install in this directory again refuses to start on them. The "
+        "data from before the upgrade is kept in /backups/server-1; RESTORE.txt there says how to bring it back."
+    )
+
+
+@mock.patch("deepfellow.server.uninstall.echo")
+def test_warn_unfinished_service_upgrade_says_nothing_without_one(mock_echo: Mock, tmp_path: Path) -> None:
+    _warn_unfinished_service_upgrade(tmp_path)
+
     assert mock_echo.warning.call_count == 0
