@@ -60,6 +60,20 @@ def test_ssl_on_raises_when_server_not_running(
     assert mock_assert_docker.call_count == 1
 
 
+@mock.patch("deepfellow.server.ssl_on.load_install_compose_file")
+@mock.patch("deepfellow.server.ssl_on.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+@mock.patch("deepfellow.server.ssl_on.assert_docker")
+def test_ssl_on_refuses_while_a_service_upgrade_is_unfinished(
+    mock_assert_docker: Mock, mock_refuse: Mock, mock_load_install_compose_file: Mock
+) -> None:
+    with pytest.raises(typer.Exit) as exc_info:
+        ssl_on(directory=DIRECTORY, ssl_key_path=None, ssl_cert_path=None, port=None, server=None)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(DIRECTORY)
+    assert mock_load_install_compose_file.call_count == 0
+
+
 @mock.patch("deepfellow.server.ssl_on.get_token")
 @mock.patch("deepfellow.server.ssl_on.is_service_running")
 @mock.patch("deepfellow.server.ssl_on.load_install_compose_file", side_effect=typer.Exit(1))

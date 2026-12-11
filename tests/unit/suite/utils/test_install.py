@@ -2018,6 +2018,24 @@ def test_server_config_to_dict_from_dict_round_trips() -> None:
     assert result == config
 
 
+def test_server_config_from_dict_loads_a_state_from_before_the_service_upgrade_choice() -> None:
+    """A state file persisted before `upgrade_bundled_services` existed upgrades the bundled services, as is default."""
+    data = _server_config_to_dict(_make_server_config(upgrade_bundled_services=False))
+    del data["upgrade_bundled_services"]
+
+    result = _server_config_from_dict(data)
+
+    assert result.upgrade_bundled_services is True
+
+
+def test_server_config_to_dict_from_dict_round_trips_a_skipped_service_upgrade() -> None:
+    config = _make_server_config(upgrade_bundled_services=False)
+
+    result = _server_config_from_dict(_server_config_to_dict(config))
+
+    assert result.upgrade_bundled_services is False
+
+
 def test_server_config_to_dict_serializes_directory_as_string() -> None:
     config = _make_server_config()
 
@@ -3114,6 +3132,47 @@ def test_install_forwards_distinct_infra_and_server_ports_independently(
 
 
 @_patch_all_steps
+def test_install_forwards_skip_service_upgrade_to_server_config(
+    mock_server_config_to_dict: Mock,
+    mock_server_config_from_dict: Mock,
+    mock_server_config: Mock,
+    mock_infra_config_to_dict: Mock,
+    mock_infra_config_from_dict: Mock,
+    mock_infra_config: Mock,
+    mock_install_directory_intact: Mock,
+    mock_is_service_running: Mock,
+    mock_assert_docker: Mock,
+    mock_load_state: Mock,
+    mock_save_state: Mock,
+    mock_delete_state: Mock,
+    mock_update_project: Mock,
+    mock_create_workspace: Mock,
+    mock_get_token_from_login: Mock,
+    mock_set_default_server_directory: Mock,
+    mock_server_post_start_action: Mock,
+    mock_server_start: Mock,
+    mock_server_install_apply: Mock,
+    mock_infra_post_start_action: Mock,
+    mock_infra_start: Mock,
+    mock_infra_install_apply: Mock,
+    mock_echo: Mock,
+    mock_env_get: Mock,
+) -> None:
+    mock_load_state.return_value = None
+    mock_get_token_from_login.return_value = "token"
+    mock_create_workspace.return_value = _make_workspace()
+
+    install(
+        admin_name="Admin",
+        admin_email="admin@example.com",
+        admin_password="Sup3r$ecret!",
+        skip_service_upgrade=True,
+    )
+
+    assert mock_server_config.call_args.kwargs["skip_service_upgrade"] is True
+
+
+@_patch_all_steps
 def test_install_forwards_bind_addresses_to_infra_and_server_config(
     mock_server_config_to_dict: Mock,
     mock_server_config_from_dict: Mock,
@@ -4090,6 +4149,23 @@ def test_server_config_forwards_the_given_template_and_infra_api_key(
     # own "infra_api_key", unlike port/docker_network, whose explicit status genuinely depends on
     # what the user passed.
     assert "infra_api_key" in mock_server_resolve.call_args.kwargs["explicitly_provided"]
+
+
+@mock.patch("deepfellow.suite.utils.install.server_resolve")
+@mock.patch("deepfellow.suite.utils.install.server_inspect")
+def test_server_config_forwards_skip_service_upgrade(mock_server_inspect: Mock, mock_server_resolve: Mock) -> None:
+    from deepfellow.suite.utils.install import _server_config
+
+    _server_config(
+        _make_infra_config(),
+        "Admin",
+        "admin@example.com",
+        "Sup3r$ecret!",
+        False,
+        **_server_config_kwargs(skip_service_upgrade=True),
+    )
+
+    assert mock_server_resolve.call_args.kwargs["skip_service_upgrade"] is True
 
 
 @mock.patch("deepfellow.suite.utils.install.server_resolve")

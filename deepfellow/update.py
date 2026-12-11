@@ -65,7 +65,7 @@ def _run_step(step: Callable[[], None]) -> bool:
 
 @dataclass(frozen=True)
 class ServerMigrationOptions:
-    """The `server update` options for moving a server still on MongoDB to PostgreSQL."""
+    """The `server update` options for moving a server still on MongoDB to PostgreSQL, and for its bundled services."""
 
     migrate_database: bool = False
     wipe_postgres: bool = False
@@ -77,6 +77,7 @@ class ServerMigrationOptions:
     postgres_database_name: str = DF_POSTGRES_DB
     postgres_username: str = ""
     postgres_password: str = ""
+    skip_service_upgrade: bool = False
 
     def flags(self) -> list[str]:
         """Return them as options of `deepfellow update`, for a new process; the PostgreSQL ones only when given."""
@@ -84,6 +85,7 @@ class ServerMigrationOptions:
         flags += ["--wipe-postgres"] if self.wipe_postgres else []
         flags += ["--allow-drift"] if self.allow_drift else []
         flags += ["--skip-unmappable"] if self.skip_unmappable else []
+        flags += ["--skip-service-upgrade"] if self.skip_service_upgrade else []
         flags += ["--snapshot-dir", self.snapshot_dir.as_posix()]
         for option, value, default in (
             ("--postgres-url", self.postgres_url, DF_POSTGRES_URL),
@@ -222,7 +224,13 @@ def update(
         ),
     ] = False,
     snapshot_dir: Annotated[
-        Path, typer.Option(help="Directory for the Server's MongoDB snapshot, kept after the migration.")
+        Path,
+        typer.Option(
+            help=(
+                "Directory for the Server's MongoDB snapshot, kept after the migration, and for the backups of its "
+                "bundled services (in service-backups/, kept after their upgrade)."
+            )
+        ),
     ] = DF_SERVER_SNAPSHOT_DIRECTORY,
     postgres_url: Annotated[
         str,
@@ -241,6 +249,18 @@ def update(
     ] = DF_POSTGRES_DB,
     postgres_username: Annotated[str, typer.Option(help="Username for the Server's PostgreSQL")] = "",
     postgres_password: Annotated[str, typer.Option(help="Password for the Server's PostgreSQL")] = "",
+    skip_service_upgrade: Annotated[
+        bool,
+        typer.Option(
+            "--skip-service-upgrade",
+            help=(
+                "Keep the Server's bundled services (Qdrant, Milvus, MongoDB, FalkorDB, RabbitMQ) on their versions. "
+                "Without it, they're offered an upgrade to the versions this CLI bundles, backed up first (--yes "
+                "accepts it; non-interactive, they're upgraded only with --yes). An unfinished upgrade can't be "
+                "skipped."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Update DeepFellow CLI, Infra, and Server.
 
@@ -250,7 +270,8 @@ def update(
     own `--local-image` install/update) is also skipped, rather than overwritten with the
     registry image. If any attempted step fails, `update` exits with a non-zero status
     after still attempting the remaining steps. A Server still on MongoDB is moved to
-    PostgreSQL as `deepfellow server update` does it, with the same options.
+    PostgreSQL as `deepfellow server update` does it, with the same options, and its bundled
+    services are offered their upgrade as there.
     """
     migration = ServerMigrationOptions(
         migrate_database=migrate_database,
@@ -263,6 +284,7 @@ def update(
         postgres_database_name=postgres_database_name,
         postgres_username=postgres_username,
         postgres_password=postgres_password,
+        skip_service_upgrade=skip_service_upgrade,
     )
     # Modules imported by this process stay at the version from before the CLI updated itself,
     # so after a successful CLI update the Infra and Server steps run in a new `deepfellow`

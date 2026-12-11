@@ -5,10 +5,13 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import typer
@@ -204,3 +207,22 @@ def check_service_directory(directory: Path, service_name: str, missing_message:
     if not directory.is_dir():
         echo.error(missing_message or f"Create Deepfellow {service_name} first.")
         raise typer.Exit(1)
+
+
+@contextmanager
+def interrupt_on_termination() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP (e.g. a closed SSH session) into `KeyboardInterrupt` while the block runs.
+
+    So a long operation stopped that way takes back what it added, like one stopped with Ctrl-C.
+    """
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
+        raise KeyboardInterrupt
+
+    signums = [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+    previous = {signum: signal.signal(signum, interrupt) for signum in signums}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)

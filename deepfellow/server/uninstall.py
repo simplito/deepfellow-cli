@@ -21,6 +21,7 @@ from deepfellow.server.utils.postgres_migration import (
     POSTGRES_ROLLBACK_ENV,
     kept_database_volumes,
 )
+from deepfellow.server.utils.service_upgrade import RESTORE_FILE, unfinished_upgrade
 from deepfellow.server.utils.systemd import remove_nightshift_timers
 from deepfellow.server.utils.validation import check_server_directory
 
@@ -77,6 +78,26 @@ def _keep_database_volume_credentials(directory: Path, keep_dir: Path = DF_SERVE
         )
 
 
+def _warn_unfinished_service_upgrade(directory: Path) -> None:
+    """Warn that the record of an unfinished upgrade of the bundled services goes with the install directory.
+
+    The record is what keeps the install from starting on their half-upgraded volumes, which uninstalling keeps.
+    """
+    record = unfinished_upgrade(directory)
+    if record is None:
+        return
+    backup = record.get("backup_directory")
+    echo.warning(
+        "The upgrade of the bundled services of this install is unfinished: their Docker volumes, which uninstalling "
+        "keeps, may hold half-upgraded data, and an install in this directory again refuses to start on them."
+        + (
+            f" The data from before the upgrade is kept in {backup}; {RESTORE_FILE} there says how to bring it back."
+            if backup
+            else ""
+        )
+    )
+
+
 @app.command()
 def uninstall(
     directory: Path = directory_option("DeepFellow Server directory."),
@@ -85,6 +106,7 @@ def uninstall(
     echo.info("Uninstalling DeepFellow Server.")
     check_server_directory(directory)
     assert_docker()
+    _warn_unfinished_service_upgrade(directory)
 
     echo.info("Turning off DeepFellow Server.")
     run(["docker", "compose", "rm", "-s", "-f"], directory, quiet=True)

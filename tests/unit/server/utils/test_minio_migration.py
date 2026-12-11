@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from deepfellow.common.defaults import SEAWEEDFS_S3_ACCESS_KEY, SEAWEEDFS_S3_SECRET_KEY
+from deepfellow.common.defaults import SEAWEEDFS_S3_ACCESS_KEY, SEAWEEDFS_S3_SECRET_KEY, VOLUME_HELPER_IMAGE
 from deepfellow.common.docker import DockerError
 from deepfellow.common.state import state
 from deepfellow.server.utils.minio_migration import (
@@ -875,7 +875,7 @@ def test_migrate_runs_full_pipeline_and_cleans_up_on_success(
     commands = [call.args[0] for call in mock_run.call_args_list]
     assert ["docker", "volume", "create", _TMP_VOLUME] in commands
     assert ["docker", "volume", "create", _NEW_VOLUME_NAME] in commands
-    assert any(cmd[:3] == ["docker", "run", "--rm"] and "alpine" in cmd and "cp" in cmd for cmd in commands)
+    assert any(cmd[:3] == ["docker", "run", "--rm"] and VOLUME_HELPER_IMAGE in cmd and "cp" in cmd for cmd in commands)
     # The old MinIO volume is only ever read, never wiped.
     assert not any(cmd[:3] == ["docker", "run", "--rm"] and "find" in cmd and "-delete" in cmd for cmd in commands)
     src_run = next(cmd for cmd in commands if cmd[:3] == ["docker", "run", "-d"] and _SRC_CONTAINER in cmd)

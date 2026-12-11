@@ -29,6 +29,7 @@ from deepfellow.common.rest import make_request
 from deepfellow.common.state import state
 from deepfellow.common.system import run
 from deepfellow.common.validation import validate_server
+from deepfellow.server.utils.docker import refuse_while_service_upgrade_unfinished
 from deepfellow.server.utils.login import get_token
 from deepfellow.server.utils.options import directory_option
 
@@ -76,6 +77,9 @@ def ssl_on(
     if (ssl_key_path and not ssl_cert_path) or (not ssl_key_path and ssl_cert_path):
         echo.error("SSL configuration requires both SSL_KEY_PATH and SSL_CERT_PATH. Provide both or omit both.")
         raise typer.Exit(1)
+
+    # It restarts the whole install, which an unfinished service upgrade must not
+    refuse_while_service_upgrade_unfinished(directory)
 
     # Load the compose file first: `docker compose ps` below needs it, so a missing one would read as "not running"
     docker_config = load_install_compose_file(directory, "server", "Server")

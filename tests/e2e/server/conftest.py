@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
-"""Fixtures for the end-to-end test of `server update` moving a MongoDB install to PostgreSQL.
+"""Fixtures for the end-to-end tests of `server update`: moving a MongoDB install to PostgreSQL, and upgrading the
+bundled services (`test_update_bundled_services.py`, which says what it needs itself).
 
-The test runs the CLI as a customer does, as a subprocess, against a Docker daemon of its own: a `docker:dind`
+The tests run the CLI as a customer does, as a subprocess, against a Docker daemon of their own: a `docker:dind`
 container. The fixed `container_name`s of a Server install (`server`, `mongo`, ...) therefore don't collide with an
-install on this machine, which the test never touches. The starting installs are made by the CLI of the last release
-before 0.42 (`v0.41.0`, unpacked with `git archive`) on its Server image, as customers made them.
+install on this machine, which the tests never touch. The starting installs are made by the CLI of an earlier release
+(unpacked from its git tag with `git archive`) on its Server image, as customers made them; for the move to PostgreSQL
+that is the last release before 0.42 (`v0.41.0`).
 
-It needs:
+The move to PostgreSQL needs:
 
 - `DF_E2E_MIGRATION_TARGET_IMAGE`: the Server image to update to, with a tag (e.g. the 0.43 candidate). The sandbox
   daemon pulls it; if the registry doesn't have it, it is copied from this machine's Docker and installed with
@@ -17,12 +19,17 @@ It needs:
 - a Docker engine that runs privileged containers, `git` with the tag `v0.41.0`, and `uv`;
 - network access, for the images a Server install uses (MongoDB, PostgreSQL, RabbitMQ, Server 0.41 and 0.42).
 
-Optional: `DF_E2E_MIGRATION_WORK_DIRECTORY`, the directory for the installs and snapshots (default: a pytest temporary
-directory). The sandbox daemon mounts it at the same path, so it must be a directory the Docker engine sees at that
-path (not, e.g., a `/tmp` private to a sandboxed shell).
+Optional:
 
-The sandbox daemon keeps its images in the `dfcliit-migration-images` volume, so a later run doesn't pull them again;
-`docker volume rm dfcliit-migration-images` frees the space. Runs at once would share it: run one at a time.
+- `DF_E2E_MIGRATION_WORK_DIRECTORY`, the directory for the installs and snapshots of every test here (default: a
+  pytest temporary directory). The sandbox daemon mounts it at the same path, so it must be a directory the Docker
+  engine sees at that path (not, e.g., a `/tmp` private to a sandboxed shell);
+- `DF_E2E_SANDBOX_NAME`, the name the sandbox container starts with and the name of its image cache volume (with
+  `-images`); default `dfcliit-migration`.
+
+The sandbox daemon keeps its images in the `dfcliit-migration-images` volume (by default), so a later run doesn't pull
+them again; `docker volume rm dfcliit-migration-images` frees the space. Runs at once would share it: run one at a
+time, or give each its own `DF_E2E_SANDBOX_NAME`.
 """
 
 import contextlib
@@ -36,7 +43,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +54,7 @@ from deepfellow.server.utils.postgres_migration import ImageSupport, image_suppo
 
 TARGET_IMAGE_ENV_NAME = "DF_E2E_MIGRATION_TARGET_IMAGE"
 WORK_DIRECTORY_ENV_NAME = "DF_E2E_MIGRATION_WORK_DIRECTORY"
+SANDBOX_NAME_ENV_NAME = "DF_E2E_SANDBOX_NAME"
 
 SERVER_IMAGE_HUB = "hub.simplito.com/deepfellow/deepfellow-server"
 OLD_CLI_TAG = "v0.41.0"
@@ -58,7 +66,7 @@ ADMIN_PASSWORD = "E2e-Migration-Passw0rd!"
 ORGANIZATION_NAME = "Created on MongoDB"
 
 DIND_IMAGE = "docker:dind"
-IMAGE_CACHE_VOLUME = "dfcliit-migration-images"
+SANDBOX_NAME = "dfcliit-migration"
 INFRA_DOCKER_NETWORK = "deepfellow-infra-net"
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -121,8 +129,10 @@ class Sandbox:
             environment["HOME"] = str(home)
         return environment
 
-    def docker(self, *arguments: str, timeout: int = 600, check: bool = True) -> subprocess.CompletedProcess[str]:
-        """Run one `docker` command against the sandbox daemon."""
+    def docker(
+        self, *arguments: str, timeout: int = 600, check: bool = True, input: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run one `docker` command against the sandbox daemon, with `input` on its stdin."""
         completed = subprocess.run(
             ["docker", *arguments],
             capture_output=True,
@@ -130,6 +140,7 @@ class Sandbox:
             timeout=timeout,
             check=False,
             env=self.environment(),
+            input=input,
         )
         if check and completed.returncode != 0:
             pytest.fail(f"docker {' '.join(arguments)} failed:\n{completed.stdout}\n{completed.stderr}")
@@ -152,6 +163,14 @@ class Sandbox:
         """The names of the running containers of the sandbox daemon."""
         return self.docker("ps", "--format", "{{.Names}}").stdout.split()
 
+    @contextlib.contextmanager
+    def as_docker_host(self) -> Iterator[None]:
+        """Point the CLI's own code, called in this process, at the sandbox daemon while in the block."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("DOCKER_HOST", self.docker_host)
+            patch.setenv("DOCKER_CONFIG", self.environment()["DOCKER_CONFIG"])
+            yield
+
 
 @dataclass(frozen=True)
 class Cli:
@@ -162,16 +181,17 @@ class Cli:
     home: Path
     sandbox: Sandbox
 
-    def command(self, *arguments: str) -> list[str]:
-        """The command line of `deepfellow --yes --non-interactive <arguments>`."""
-        return [str(self.python), "-m", "deepfellow.main", "--yes", "--non-interactive", *arguments]
+    def command(self, *arguments: str, yes: bool = True) -> list[str]:
+        """The command line of `deepfellow --yes --non-interactive <arguments>`, without `--yes` unless `yes`."""
+        flags = ["--yes", "--non-interactive"] if yes else ["--non-interactive"]
+        return [str(self.python), "-m", "deepfellow.main", *flags, *arguments]
 
     def run(
-        self, *arguments: str, expect_success: bool = True, timeout: int = 1800
+        self, *arguments: str, expect_success: bool = True, timeout: int = 1800, yes: bool = True
     ) -> subprocess.CompletedProcess[str]:
         """Run the CLI and return the finished process; fail the test if it exits non-zero and `expect_success`."""
         completed = subprocess.run(
-            self.command(*arguments),
+            self.command(*arguments, yes=yes),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -183,8 +203,13 @@ class Cli:
             pytest.fail(f"deepfellow {' '.join(arguments)} exited {completed.returncode}:\n{output(completed)}")
         return completed
 
-    def run_interrupted(self, marker: str, *arguments: str, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
+    def run_interrupted(
+        self, marker: str, *arguments: str, timeout: int = 1800, delay: float = 0
+    ) -> subprocess.CompletedProcess[str]:
         """Run the CLI and send it SIGTERM (as a closed SSH session does) once a line of its output has `marker`.
+
+        With `delay`, the signal is sent that many seconds after the line, so that the step the line announces is
+        under way.
 
         Returns:
             The finished process, its stdout holding the output (with stderr) up to its end.
@@ -209,15 +234,17 @@ class Cli:
 
             watchdog = threading.Timer(timeout, kill)
             watchdog.start()
+            terminate = threading.Timer(delay, process.send_signal, (signal.SIGTERM,))
             try:
                 for line in process.stdout:
                     lines.append(line)
                     if not signalled and marker in line:
-                        process.send_signal(signal.SIGTERM)
+                        terminate.start()
                         signalled = True
                 returncode = process.wait(timeout=60)
             finally:
                 watchdog.cancel()
+                terminate.cancel()
                 kill()
         if not signalled:
             pytest.fail(f"no output line had {marker!r}:\n{''.join(lines)}")
@@ -293,13 +320,16 @@ def target_image_name() -> str:
         pytest.skip(f"set {TARGET_IMAGE_ENV_NAME} to the Server image to update to, with a tag, to run this test")
     if ":" not in image.rsplit("/", 1)[-1]:
         pytest.fail(f"{TARGET_IMAGE_ENV_NAME} must name an image with a tag, not {image!r}")
-    _require_tools()
     return image
 
 
 @pytest.fixture(scope="session")
-def work_directory(target_image_name: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The directory for the installs and snapshots, mounted in the sandbox daemon at the same path."""
+def work_directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The directory for the installs and snapshots, mounted in the sandbox daemon at the same path.
+
+    Each test module skips itself unless asked to run, so this is only reached when a test runs.
+    """
+    _require_tools()
     configured = os.environ.get(WORK_DIRECTORY_ENV_NAME)
     if not configured:
         return tmp_path_factory.mktemp("migration").resolve()
@@ -312,14 +342,18 @@ def work_directory(target_image_name: str, tmp_path_factory: pytest.TempPathFact
 def sandbox(work_directory: Path) -> Iterator[Sandbox]:
     """A `docker:dind` daemon of the test's own, on a free port, that sees `work_directory` at the same path."""
     api_port, server_port = free_port(), free_port()
-    name = f"dfcliit-migration-{uuid.uuid4().hex[:8]}"
+    sandbox_name = os.environ.get(SANDBOX_NAME_ENV_NAME) or SANDBOX_NAME
+    name = f"{sandbox_name}-{uuid.uuid4().hex[:8]}"
     _host_docker(
         "run", "-d", "--name", name, "--privileged",
         "-e", "DOCKER_TLS_CERTDIR=",
+        # dind mounts a tmpfs over its /tmp unless /tmp is a mount already, which would hide a work directory there
+        # (pytest's default): the sandbox daemon would then bind empty directories in place of the install's files.
+        "--tmpfs", "/tmp",
         "-p", f"127.0.0.1:{api_port}:2375",
         "-p", f"127.0.0.1:{server_port}:{server_port}",
         "-v", f"{work_directory}:{work_directory}",
-        "-v", f"{IMAGE_CACHE_VOLUME}:/var/lib/docker",
+        "-v", f"{sandbox_name}-images:/var/lib/docker",
         DIND_IMAGE,
         timeout=600,
     )  # fmt: skip
@@ -337,31 +371,50 @@ def sandbox(work_directory: Path) -> Iterator[Sandbox]:
 
 
 @pytest.fixture(scope="session")
-def old_cli_directory(work_directory: Path) -> Path:
+def old_cli(work_directory: Path) -> Callable[[str], Path]:
+    """Unpack the CLI of a release by its git tag, with its dependencies in its own `.venv`, and return its directory.
+
+    Each tag is unpacked once a session; a tag git doesn't have skips the test.
+    """
+    directories: dict[str, Path] = {}
+
+    def unpack(tag: str) -> Path:
+        if tag in directories:
+            return directories[tag]
+        directory = work_directory / f"cli-{tag}"
+        archive = subprocess.run(
+            ["git", "archive", tag], capture_output=True, cwd=REPOSITORY_ROOT, check=False, timeout=120
+        )
+        if archive.returncode != 0:
+            pytest.skip(f"git has no tag {tag} (`git fetch --tags`): {archive.stderr.decode(errors='replace')}")
+        directory.mkdir()
+        subprocess.run(["tar", "-x", "-C", str(directory)], input=archive.stdout, check=True, timeout=120)
+        subprocess.run(
+            ["uv", "sync", "--frozen", "--no-dev", "--quiet"],
+            cwd=directory,
+            env=_base_environment(),
+            check=True,
+            timeout=600,
+        )
+        directories[tag] = directory
+        return directory
+
+    return unpack
+
+
+@pytest.fixture(scope="session")
+def old_cli_directory(old_cli: Callable[[str], Path]) -> Path:
     """The CLI of 0.41, unpacked from its git tag, with its dependencies installed in its own `.venv`."""
-    directory = work_directory / f"cli-{OLD_CLI_TAG}"
-    directory.mkdir()
-    archive = subprocess.run(
-        ["git", "archive", OLD_CLI_TAG], capture_output=True, cwd=REPOSITORY_ROOT, check=False, timeout=120
-    )
-    if archive.returncode != 0:
-        pytest.skip(f"git has no tag {OLD_CLI_TAG} (`git fetch --tags`): {archive.stderr.decode(errors='replace')}")
-    subprocess.run(["tar", "-x", "-C", str(directory)], input=archive.stdout, check=True, timeout=120)
-    subprocess.run(
-        ["uv", "sync", "--frozen", "--no-dev", "--quiet"],
-        cwd=directory,
-        env=_base_environment(),
-        check=True,
-        timeout=600,
-    )
-    return directory
+    return old_cli(OLD_CLI_TAG)
 
 
-def _old_cli(old_cli_directory: Path, home: Path, sandbox: Sandbox) -> Cli:
-    return Cli(old_cli_directory / ".venv" / "bin" / "python", old_cli_directory, home, sandbox)
+def old_cli_in(directory: Path, home: Path, sandbox: Sandbox) -> Cli:
+    """The CLI unpacked in `directory` (see `old_cli`), run on `home` against the sandbox daemon."""
+    return Cli(directory / ".venv" / "bin" / "python", directory, home, sandbox)
 
 
-def _cli(home: Path, sandbox: Sandbox) -> Cli:
+def current_cli(home: Path, sandbox: Sandbox) -> Cli:
+    """This CLI, run on `home` against the sandbox daemon."""
     return Cli(Path(sys.executable), REPOSITORY_ROOT, home, sandbox)
 
 
@@ -377,9 +430,14 @@ def _install_old_server(old_cli: Cli, server_port: int) -> Path:
     return old_cli.home / ".deepfellow" / "server"
 
 
-def _copy_image_from_host(sandbox: Sandbox, image: str) -> None:
+def host_has_image(image: str) -> bool:
+    """Whether this machine's Docker has `image`."""
+    return _host_docker("image", "inspect", image, check=False).returncode == 0
+
+
+def copy_image_from_host(sandbox: Sandbox, image: str) -> None:
     """Copy `image` from this machine's Docker into the sandbox daemon."""
-    if _host_docker("image", "inspect", image, check=False).returncode != 0:
+    if not host_has_image(image):
         pytest.fail(f"{image} is neither in its registry nor in this machine's Docker")
     with subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE, env=_base_environment()) as save:
         subprocess.run(
@@ -397,15 +455,13 @@ def target(target_image_name: str, sandbox: Sandbox, old_cli_directory: Path, wo
     """
     local_image = sandbox.docker("pull", "--quiet", target_image_name, timeout=1800, check=False).returncode != 0
     if local_image:
-        _copy_image_from_host(sandbox, target_image_name)
+        copy_image_from_host(sandbox, target_image_name)
     sandbox.reset()
     probe_home = work_directory / "probe-home"
     probe_home.mkdir()
-    probe = _old_cli(old_cli_directory, probe_home, sandbox)
+    probe = old_cli_in(old_cli_directory, probe_home, sandbox)
     directory = _install_old_server(probe, sandbox.server_port)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("DOCKER_HOST", sandbox.docker_host)
-        patch.setenv("DOCKER_CONFIG", sandbox.environment()["DOCKER_CONFIG"])
+    with sandbox.as_docker_host():
         support = image_support(directory, target_image_name)
     if support is ImageSupport.NONE:
         pytest.fail(f"{target_image_name} can't move a MongoDB install to PostgreSQL: update to a newer image")
@@ -424,7 +480,7 @@ def mongo_install(
     root = sandbox.work_directory / f"{request.node.name}-{uuid.uuid4().hex[:8]}"
     home = root / "home"
     home.mkdir(parents=True)
-    old_cli = _old_cli(old_cli_directory, home, sandbox)
+    old_cli = old_cli_in(old_cli_directory, home, sandbox)
     server_url = f"http://localhost:{sandbox.server_port}"
     directory = _install_old_server(old_cli, sandbox.server_port)
     old_cli.run("server", "start", "--directory", str(directory))
@@ -439,6 +495,6 @@ def mongo_install(
         server_url=server_url,
         organization_id=_organization_id(created),
         old_cli=old_cli,
-        cli=_cli(home, sandbox),
+        cli=current_cli(home, sandbox),
         sandbox=sandbox,
     )

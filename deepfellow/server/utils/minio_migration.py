@@ -21,6 +21,7 @@ from deepfellow.common.defaults import (
     SEAWEEDFS_S3_ACCESS_KEY,
     SEAWEEDFS_S3_CONFIG,
     SEAWEEDFS_S3_SECRET_KEY,
+    VOLUME_HELPER_IMAGE,
 )
 from deepfellow.common.docker import (
     DockerError,
@@ -730,7 +731,7 @@ def migrate_minio_data_to_seaweedfs(directory: Path, docker_network: str, old_se
                 f"{old_volume_name}:/src:ro",
                 "-v",
                 f"{tmp_volume}:/dst",
-                "alpine",
+                VOLUME_HELPER_IMAGE,
                 "cp",
                 "-a",
                 "/src/.",

@@ -11,6 +11,7 @@ on these installs).
 """
 
 import json
+import subprocess
 from pathlib import Path
 
 from deepfellow.common.config import read_env_file, save_env_file
@@ -37,6 +38,8 @@ MONGO_ENVS = tuple(
     if env.startswith(("MONGO_INITDB_ROOT_", "DF_MONGO_"))
 )
 INIT_MONGO_SH_VOLUME = "./init-mongo.sh:/docker-entrypoint-initdb.d/init-mongo.sh:ro"
+# Seconds the CLI waits for `docker compose exec` beyond a command's own in-container `timeout`.
+EXEC_GRACE = 30
 
 
 class MongoMigrationError(Exception):
@@ -58,21 +61,51 @@ def is_legacy_mongo_install(directory: Path) -> bool:
     return all(env in environment for env in LEGACY_MONGO_ROOT_ENVS)
 
 
-def _mongosh(directory: Path, statements: list[str]) -> None:
+def run_mongosh(
+    directory: Path,
+    statements: list[str],
+    raises: type[Exception] = MongoMigrationError,
+    timeout: int | None = None,
+) -> str:
     """Run mongosh statements in the `mongo` container, passed on stdin so no secret shows up in arguments.
 
-    The statements are wrapped in a `try`/`catch` that prints the error and does `quit(1)` - mongosh exits
-    with 0 after an uncaught error in a stdin script.
+    The statements are wrapped in a `try`/`catch` that writes the error to stderr and does `quit(1)` - mongosh
+    exits with 0 after an uncaught error in a stdin script, and its `print` and `console.error` both go to stdout.
+
+    Args:
+        directory: The install directory, where `compose.yaml` is.
+        statements: The mongosh statements to run, in order.
+        raises: The exception raised, with mongosh's stderr, when the statements fail.
+        timeout: Seconds mongosh may run; it is then stopped inside the container. No limit when `None`.
+
+    Returns:
+        What mongosh printed. It echoes the value of each statement read from stdin, so callers mark their own
+        output rather than reading the last line.
+
+    Raises:
+        Exception: `raises`, when mongosh fails or runs out of time.
     """
     body = "\n".join(f"  {statement}" for statement in statements)
-    script = f"try {{\n{body}\n}} catch (error) {{\n  print(error.message);\n  quit(1);\n}}\n"
-    run(
-        ["docker", "compose", "exec", "-T", "mongo", "mongosh", "--quiet"],
-        cwd=directory,
-        raises=MongoMigrationError,
-        capture_output=True,
-        input=script,
+    script = (
+        f'try {{\n{body}\n}} catch (error) {{\n  process.stderr.write(String(error.message) + "\\n");\n  quit(1);\n}}\n'
     )
+    exec_mongo = ["docker", "compose", "exec", "-T", "mongo"]
+    command = [*exec_mongo, "mongosh", "--quiet"]
+    if timeout is not None:
+        # The in-container `timeout` stops mongosh itself; the CLI's own limit is only a backstop for exec.
+        command = [*exec_mongo, "timeout", str(timeout), "mongosh", "--quiet"]
+    try:
+        output = run(
+            command,
+            cwd=directory,
+            raises=raises,
+            capture_output=True,
+            input=script,
+            timeout=None if timeout is None else timeout + EXEC_GRACE,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise raises(f"mongosh didn't finish within {timeout} s") from exc
+    return output or ""
 
 
 def _create_app_user(directory: Path, user: str, password: str, database: str) -> None:
@@ -82,7 +115,7 @@ def _create_app_user(directory: Path, user: str, password: str, database: str) -
     are read inside the container rather than passed to it.
     """
     new_user = {"user": user, "pwd": password, "roles": [{"role": "readWrite", "db": database}]}
-    _mongosh(
+    run_mongosh(
         directory,
         [
             'db.getSiblingDB("admin").auth('
@@ -94,7 +127,7 @@ def _create_app_user(directory: Path, user: str, password: str, database: str) -
 
 def _verify_app_user(directory: Path, user: str, password: str, database: str) -> None:
     """Check the server's new account can log in and read its database."""
-    _mongosh(
+    run_mongosh(
         directory,
         [
             f'db.getSiblingDB("admin").auth({json.dumps(user)}, {json.dumps(password)});',

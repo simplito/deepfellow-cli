@@ -199,6 +199,7 @@ def test_update_skip_cli_runs_steps_in_process(
         postgres_database_name=DF_POSTGRES_DB,
         postgres_username="",
         postgres_password="",
+        skip_service_upgrade=False,
     )
 
 
@@ -530,6 +531,7 @@ def test_update_forwards_server_migration_options_to_new_process(
         postgres_database_name="pg-db",
         postgres_username="pg-user",
         postgres_password="pg-password",
+        skip_service_upgrade=True,
     )
 
     command = mock_run.call_args.args[0]
@@ -540,6 +542,7 @@ def test_update_forwards_server_migration_options_to_new_process(
         "--wipe-postgres",
         "--allow-drift",
         "--skip-unmappable",
+        "--skip-service-upgrade",
         "--snapshot-dir",
         (Path.home() / "snapshots").as_posix(),
         "--postgres-url",
@@ -579,6 +582,7 @@ def test_update_skip_cli_passes_server_migration_options_to_server_update(
         snapshot_dir=tmp_path / "snapshots",
         postgres_url="db.example:5432",
         postgres_username="pg-user",
+        skip_service_upgrade=True,
     )
 
     assert mock_update_server.call_args.kwargs == {
@@ -593,6 +597,7 @@ def test_update_skip_cli_passes_server_migration_options_to_server_update(
         "postgres_database_name": DF_POSTGRES_DB,
         "postgres_username": "pg-user",
         "postgres_password": "",
+        "skip_service_upgrade": True,
     }
 
 
@@ -609,5 +614,5 @@ def test_update_server_has_no_typer_defaults_for_other_commands_to_inherit() -> 
 def test_update_help_shows_server_migration_options() -> None:
     result = CliRunner().invoke(app, ["update", "--help"])
 
-    for option in ("--migrate-database", "--wipe-postgres", "--snapshot-dir"):
+    for option in ("--migrate-database", "--wipe-postgres", "--snapshot-dir", "--skip-service-upgrade"):
         assert option in result.output

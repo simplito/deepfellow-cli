@@ -18,6 +18,7 @@ from deepfellow.server.utils.docker import (
     has_nightshift_service,
     print_nightshift_status,
     reconcile_nightshift_running_state,
+    refuse_while_service_upgrade_unfinished,
     restart_nightshift,
     service_running_or_exit,
     start_nightshift,
@@ -50,6 +51,38 @@ def test_start_server_ensures_network_and_starts_compose(
     assert mock_run.call_args == mock.call(
         ["docker", "compose", "up", "-d", "--wait", "--remove-orphans"], cwd=tmp_path, raises=DockerError
     )
+
+
+@mock.patch("deepfellow.server.utils.docker.echo")
+@mock.patch("deepfellow.server.utils.docker.run")
+@mock.patch("deepfellow.server.utils.docker.ensure_network")
+@mock.patch("deepfellow.server.utils.docker.unfinished_upgrade_notice", return_value="unfinished")
+def test_start_server_refuses_while_a_service_upgrade_is_unfinished(
+    mock_notice: mock.MagicMock,
+    mock_ensure_network: mock.MagicMock,
+    mock_run: mock.MagicMock,
+    mock_echo: mock.MagicMock,
+    tmp_path: Path,
+):
+    with pytest.raises(typer.Exit) as exc_info:
+        start_server(tmp_path)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_notice.call_args == mock.call(tmp_path)
+    assert mock_echo.error.call_args == mock.call("unfinished")
+    assert mock_ensure_network.call_count == 0
+    assert mock_run.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.docker.echo")
+@mock.patch("deepfellow.server.utils.docker.unfinished_upgrade_notice", return_value=None)
+def test_refuse_while_service_upgrade_unfinished_passes_without_a_record(
+    mock_notice: mock.MagicMock, mock_echo: mock.MagicMock, tmp_path: Path
+):
+    refuse_while_service_upgrade_unfinished(tmp_path)
+
+    assert mock_notice.call_args == mock.call(tmp_path)
+    assert mock_echo.error.call_count == 0
 
 
 @mock.patch("deepfellow.server.utils.docker.volume_exists", return_value=True)
@@ -1097,3 +1130,15 @@ def test_nightshift_not_installed_hint_points_at_update_and_install():
     assert "deepfellow server update" in NIGHTSHIFT_NOT_INSTALLED_HINT
     assert "deepfellow server install" in NIGHTSHIFT_NOT_INSTALLED_HINT
     assert "before Nightshift existed" not in NIGHTSHIFT_NOT_INSTALLED_HINT
+
+
+@mock.patch("deepfellow.server.utils.docker.echo")
+@mock.patch("deepfellow.server.utils.docker.unfinished_upgrade_notice", return_value="It is unfinished.")
+def test_refuse_while_service_upgrade_unfinished_says_why_the_command_cant_go_on(
+    mock_notice: mock.MagicMock, mock_echo: mock.MagicMock, tmp_path: Path
+):
+    with pytest.raises(typer.Exit) as exc_info:
+        refuse_while_service_upgrade_unfinished(tmp_path, "The update can't go on.")
+
+    assert exc_info.value.exit_code == 1
+    assert mock_echo.error.call_args == mock.call("The update can't go on. It is unfinished.")

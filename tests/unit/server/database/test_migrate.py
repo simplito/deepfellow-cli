@@ -3,8 +3,6 @@
 
 """Tests for `deepfellow server database migrate`."""
 
-import os
-import signal
 from pathlib import Path
 from unittest import mock
 from unittest.mock import MagicMock, Mock
@@ -23,10 +21,8 @@ from deepfellow.server.database.migrate import (
     UNMAPPABLE_ADVICE,
     MigrationOptions,
     SnapshotSpace,
-    _interrupt_on_termination,
     _Migration,
     choose_postgres,
-    format_size,
     migrate,
     migrate_database,
     preflight,
@@ -668,24 +664,7 @@ def test_migrate_database_success_keeps_snapshot(
     assert mock_discard_snapshot.call_count == 0
 
 
-def test_interrupt_on_termination_turns_sigterm_into_keyboard_interrupt_and_restores_handler() -> None:
-    handler_before = signal.getsignal(signal.SIGTERM)
-
-    with pytest.raises(KeyboardInterrupt), _interrupt_on_termination():
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    assert signal.getsignal(signal.SIGTERM) == handler_before
-
-
-@pytest.mark.parametrize(
-    ("size", "expected"),
-    [(0, "0 B"), (1023, "1023 B"), (1536, "1.5 KiB"), (5 * 1024**3, "5.0 GiB"), (3 * 1024**5, "3072.0 TiB")],
-)
-def test_format_size(size: int, expected: str) -> None:
-    assert format_size(size) == expected
-
-
-@mock.patch(f"{MODULE}.shutil.disk_usage")
+@mock.patch("deepfellow.common.disk.shutil.disk_usage")
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
 def test_preflight_refuses_with_the_bytes_missing(
@@ -704,7 +683,7 @@ def test_preflight_refuses_with_the_bytes_missing(
     assert "The previous version (deepfellow-server:1.0.0) and the MongoDB data are kept" in summary
 
 
-@mock.patch(f"{MODULE}.shutil.disk_usage", return_value=Mock(free=2000))
+@mock.patch("deepfellow.common.disk.shutil.disk_usage", return_value=Mock(free=2000))
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
 def test_preflight_with_previous_image_says_how_to_recover_from_a_hard_stop(
@@ -718,7 +697,7 @@ def test_preflight_with_previous_image_says_how_to_recover_from_a_hard_stop(
     assert f"DF_SERVER_IMAGE=deepfellow-server:1.0.0 in {(tmp_path / '.env').as_posix()}" in summary
 
 
-@mock.patch(f"{MODULE}.shutil.disk_usage", return_value=Mock(free=2000))
+@mock.patch("deepfellow.common.disk.shutil.disk_usage", return_value=Mock(free=2000))
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
 def test_preflight_with_previous_image_older_than_0_42_keeps_0_42_for_rollback(
@@ -732,7 +711,7 @@ def test_preflight_with_previous_image_older_than_0_42_keeps_0_42_for_rollback(
     assert f"DF_SERVER_IMAGE=deepfellow-server:v0.42.0 in {(tmp_path / '.env').as_posix()}" in summary
 
 
-@mock.patch(f"{MODULE}.shutil.disk_usage", return_value=Mock(free=2000))
+@mock.patch("deepfellow.common.disk.shutil.disk_usage", return_value=Mock(free=2000))
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
 def test_preflight_without_previous_image_gives_no_recovery_advice(
@@ -745,7 +724,7 @@ def test_preflight_without_previous_image_gives_no_recovery_advice(
     assert "DF_SERVER_IMAGE=" not in summary
 
 
-@mock.patch(f"{MODULE}.shutil.disk_usage")
+@mock.patch("deepfellow.common.disk.shutil.disk_usage")
 @mock.patch(f"{MODULE}.mongo_data_size", return_value=1000)
 @mock.patch(f"{MODULE}.echo")
 def test_preflight_passes_with_twice_the_data_free(
@@ -1187,7 +1166,7 @@ def test_snapshot_space_needs_twice_the_data(data_size: int, free: int, needed: 
     assert space.missing == missing
 
 
-@mock.patch("deepfellow.server.database.migrate.shutil.disk_usage", return_value=Mock(free=500))
+@mock.patch("deepfellow.common.disk.shutil.disk_usage", return_value=Mock(free=500))
 @mock.patch("deepfellow.server.database.migrate.mongo_data_size", return_value=100)
 def test_snapshot_space_measures_data_and_free_space_where_the_snapshot_goes(
     mock_mongo_data_size: Mock, mock_disk_usage: Mock, tmp_path: Path
@@ -1197,3 +1176,37 @@ def test_snapshot_space_measures_data_and_free_space_where_the_snapshot_goes(
     assert result == SnapshotSpace(data_size=100, free=500)
     assert mock_mongo_data_size.call_args == mock.call(tmp_path)
     assert mock_disk_usage.call_args == mock.call(tmp_path)
+
+
+@mock.patch(f"{MODULE}._check_can_migrate")
+@mock.patch(f"{MODULE}.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+def test_migrate_database_refused_while_a_service_upgrade_is_unfinished(
+    mock_refuse: Mock, mock_check: Mock, mongo_install: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(typer.Exit) as exc_info:
+        migrate_database(mongo_install, snapshot_dir=tmp_path / "snapshots")
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(
+        mongo_install, "The data can't be moved to PostgreSQL. Nothing was changed."
+    )
+    assert mock_check.call_count == 0
+
+
+@mock.patch(f"{MODULE}.run", side_effect=MigrationError("pull failed"))
+def test_run_migration_failure_starts_the_server_its_caller_stopped(
+    mock_run: Mock, docker_steps: dict[str, Mock], mongo_install: Path, tmp_path: Path
+) -> None:
+    save_env_file(mongo_install / ".env", {"DF_SERVER_IMAGE": "deepfellow-server:1.0.0"}, quiet=True)
+
+    with pytest.raises(typer.Exit):
+        run_migration(
+            mongo_install,
+            MigrationOptions(snapshot_dir=tmp_path / "snapshots"),
+            prepare=True,
+            new_image="deepfellow-server:2.0.0",
+            server_stopped=True,
+        )
+
+    assert docker_steps["stop_server_services"].call_count == 0
+    assert docker_steps["start_server"].call_args == mock.call(mongo_install)

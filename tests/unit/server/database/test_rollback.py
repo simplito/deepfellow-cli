@@ -324,3 +324,19 @@ def test_rollback_database_refused_without_previous_image_changes_nothing(
     assert "DF_SERVER_IMAGE" in mock_echo.error.call_args.args[0]
     assert mock_stop.call_count == 0
     assert read_env_file(migrated_install / ".env")["DF_DB_BACKEND"] == "postgres"
+
+
+@mock.patch("deepfellow.server.database.rollback.stop_server_services")
+@mock.patch("deepfellow.server.database.rollback.refuse_while_service_upgrade_unfinished", side_effect=typer.Exit(1))
+def test_rollback_database_refused_while_a_service_upgrade_is_unfinished(
+    mock_refuse: Mock, mock_stop: Mock, migrated_install: Path
+) -> None:
+    with pytest.raises(typer.Exit) as exc_info:
+        rollback_database(migrated_install)
+
+    assert exc_info.value.exit_code == 1
+    assert mock_refuse.call_args == mock.call(
+        migrated_install, "The install can't go back to MongoDB. Nothing was changed."
+    )
+    assert mock_stop.call_count == 0
+    assert read_env_file(migrated_install / ".env")["DF_DB_BACKEND"] == "postgres"
