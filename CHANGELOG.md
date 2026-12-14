@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `server update` and `deepfellow update` take an install still on MongoDB to a version newer than 0.43 through the newest 0.43 release
 - Bundled FalkorDB is 4.22.6
 - `server install` refuses to start the bundled services on Docker volumes kept by `server uninstall`
 
@@ -22,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A reinstall no longer starts Qdrant 1.19 on older Qdrant data
 
 ### Removed
+
+- `server database migrate` and `server database check`: `server update` moves an install still on MongoDB to PostgreSQL
+- `server update` no longer moves MongoDB off its root account, nor offers to move the data on 0.42
 
 ## [0.43.0] - 2026-12-09
 

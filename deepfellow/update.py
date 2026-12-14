@@ -190,9 +190,9 @@ def update(
         typer.Option(
             "--migrate-database",
             help=(
-                "Don't ask: on a Server still on MongoDB, move the data to PostgreSQL as part of the update - "
-                "required by versions that run on PostgreSQL only, optional before (--yes doesn't answer it; "
-                "non-interactive, the data is moved only with this flag)."
+                "Don't ask before moving the data of a Server still on MongoDB to PostgreSQL as part of the update "
+                "(a version newer than 0.43 is reached through 0.43). --yes doesn't answer that question: a "
+                "non-interactive update that moves the data needs this flag."
             ),
         ),
     ] = False,

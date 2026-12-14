@@ -87,7 +87,7 @@ POSTGRES_TLS_ENV_KEYS = ("DF_POSTGRES_SSLMODE", "DF_POSTGRES_SSLROOTCERT")
 # Passwords DeepFellow Server refuses for PostgreSQL (see its `server/core/postgres.py`), plus its own default.
 POSTGRES_PLACEHOLDER_PASSWORDS = frozenset({"", "change-me", "secret"})
 
-# MongoDB snapshots taken by `server database migrate`. Outside the install directory, which
+# MongoDB snapshots taken by the migration of `server update`. Outside the install directory, which
 # `server uninstall` deletes.
 DF_SERVER_SNAPSHOT_DIRECTORY = DF_DEEPFELLOW_DIRECTORY / "db-snapshots"
 # In the install directory: the `.env` values of the backend a migration or rollback left behind,

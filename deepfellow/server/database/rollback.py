@@ -91,8 +91,7 @@ def rollback_database(directory: Path, *, discard_postgres_writes: bool = False)
     echo.success(f"DeepFellow Server uses MongoDB again, on {previous_image}.")
     echo.info(
         f"The PostgreSQL data volume and its settings ({POSTGRES_ROLLBACK_ENV}) are kept; "
-        "`deepfellow server database migrate` (from 0.43 also `deepfellow server update`) migrates again from the "
-        "current MongoDB data, after asking to delete "
+        "`deepfellow server update` migrates again from the current MongoDB data, after asking to delete "
         "what PostgreSQL holds (or pass --wipe-postgres). `deepfellow server uninstall` doesn't remove that volume "
         "(`prune` does); remove it with `docker volume rm` once its data is no longer needed."
     )

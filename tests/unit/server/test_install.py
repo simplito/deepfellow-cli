@@ -138,8 +138,6 @@ MOCK_START_SERVER = mock.patch("deepfellow.server.utils.install.start_server")
 MOCK_DISPATCH_POST_START_ACTION = mock.patch("deepfellow.server.utils.install.dispatch_post_start_action")
 MOCK_RESOLVE_ADMIN_CREDS = mock.patch("deepfellow.server.utils.install.resolve_admin_creds")
 MOCK_APPLY_ADMIN = mock.patch("deepfellow.server.utils.install.apply_admin")
-MOCK_IS_LEGACY_MONGO_INSTALL = mock.patch("deepfellow.server.utils.install.is_legacy_mongo_install")
-MOCK_MIGRATE_MONGO_TO_APP_USER = mock.patch("deepfellow.server.utils.install.migrate_mongo_to_app_user")
 MOCK_RESOLVE_COMPOSE_VOLUME_NAME = mock.patch("deepfellow.server.utils.configure.resolve_compose_volume_name")
 MOCK_VOLUME_EXISTS = mock.patch("deepfellow.server.utils.configure.volume_exists")
 MOCK_REMOVE_VOLUME = mock.patch("deepfellow.server.utils.configure.remove_volume")
@@ -5849,9 +5847,7 @@ def test_refuse_mongo_reinstall_allows_postgres_install(tmp_path: Path) -> None:
 def test_refuse_mongo_reinstall_refuses_install_on_mongo(env: str, tmp_path: Path) -> None:
     (tmp_path / ".env").write_text(env)
 
-    with pytest.raises(
-        InstallError, match=r"data is in MongoDB.*`deepfellow server database migrate` \(optional.*from 0\.43"
-    ):
+    with pytest.raises(InstallError, match=r"data is in MongoDB.*`deepfellow server update`.*moves the data"):
         refuse_mongo_reinstall(tmp_path)
 
 

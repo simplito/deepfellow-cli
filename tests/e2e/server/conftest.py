@@ -12,10 +12,12 @@ that is the last release before 0.42 (`v0.41.0`).
 
 The move to PostgreSQL needs:
 
-- `DF_E2E_MIGRATION_TARGET_IMAGE`: the Server image to update to, with a tag (e.g. the 0.43 candidate). The sandbox
-  daemon pulls it; if the registry doesn't have it, it is copied from this machine's Docker and installed with
-  `--local-image`. What the test checks depends on that image: a PostgreSQL-only one (0.43 on) moves the data as part
-  of the update, one that still runs on MongoDB (0.42) moves it right after the update;
+- `DF_E2E_MIGRATION_TARGET_IMAGE`: the Server image to update to, with a tag (e.g. the 0.43 or 0.44 candidate). The
+  sandbox daemon pulls it; if the registry doesn't have it, it is copied from this machine's Docker and installed with
+  `--local-image`. It must run on PostgreSQL only (0.43 on): a 0.43 one moves the data as part of the update, and
+  one newer than 0.43 has no migration tools, so the update goes through the newest 0.43 release from the registry
+  first. Such an image must
+  be in the registry: a local one is refused on an install on MongoDB, so the tests skip;
 - a Docker engine that runs privileged containers, `git` with the tag `v0.41.0`, and `uv`;
 - network access, for the images a Server install uses (MongoDB, PostgreSQL, RabbitMQ, Server 0.41 and 0.42).
 
@@ -50,7 +52,9 @@ from pathlib import Path
 import pytest
 
 from deepfellow.common.config import read_env_file
-from deepfellow.server.utils.postgres_migration import ImageSupport, image_support
+from deepfellow.common.registry import image_tag
+from deepfellow.common.version import parse_major_minor
+from deepfellow.server.utils.postgres_migration import MIGRATION_WAYPOINT_VERSION, ImageSupport, image_support
 
 TARGET_IMAGE_ENV_NAME = "DF_E2E_MIGRATION_TARGET_IMAGE"
 WORK_DIRECTORY_ENV_NAME = "DF_E2E_MIGRATION_WORK_DIRECTORY"
@@ -263,11 +267,14 @@ class TargetImage:
     image: str
     local_image: bool
     support: ImageSupport
+    through_waypoint: bool = False
 
-    @property
-    def postgres_only(self) -> bool:
-        """Whether updating a MongoDB install to it moves the data as part of the update (0.43 on)."""
-        return self.support is ImageSupport.REQUIRED
+
+def _is_newer_than_waypoint(image: str) -> bool:
+    """Whether `image` is newer than the migration waypoint (0.43), so a MongoDB install goes through 0.43 to it."""
+    tag = image_tag(image)
+    version = parse_major_minor(tag) if tag else None
+    return version is not None and version > MIGRATION_WAYPOINT_VERSION
 
 
 @dataclass(frozen=True)
@@ -451,9 +458,17 @@ def copy_image_from_host(sandbox: Sandbox, image: str) -> None:
 def target(target_image_name: str, sandbox: Sandbox, old_cli_directory: Path, work_directory: Path) -> TargetImage:
     """The image to update to, present in the sandbox daemon, and what it offers a MongoDB install.
 
-    What it offers is asked the CLI's own check, on an install of 0.41 made only for it.
+    What it offers is asked the CLI's own check, on an install of 0.41 made only for it. An image newer than 0.43
+    isn't asked: the update goes through 0.43, which moves the data.
     """
     local_image = sandbox.docker("pull", "--quiet", target_image_name, timeout=1800, check=False).returncode != 0
+    if _is_newer_than_waypoint(target_image_name):
+        if local_image:
+            pytest.skip(
+                f"{target_image_name} isn't in its registry, and an install on MongoDB refuses a local image newer "
+                "than 0.43: push it to the registry to run this test"
+            )
+        return TargetImage(target_image_name, local_image=False, support=ImageSupport.NONE, through_waypoint=True)
     if local_image:
         copy_image_from_host(sandbox, target_image_name)
     sandbox.reset()
@@ -463,8 +478,8 @@ def target(target_image_name: str, sandbox: Sandbox, old_cli_directory: Path, wo
     directory = _install_old_server(probe, sandbox.server_port)
     with sandbox.as_docker_host():
         support = image_support(directory, target_image_name)
-    if support is ImageSupport.NONE:
-        pytest.fail(f"{target_image_name} can't move a MongoDB install to PostgreSQL: update to a newer image")
+    if support is not ImageSupport.REQUIRED:
+        pytest.fail(f"{target_image_name} doesn't move a MongoDB install to PostgreSQL: use a 0.43 or newer image")
     return TargetImage(target_image_name, local_image, support)
 
 

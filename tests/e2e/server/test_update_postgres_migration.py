@@ -4,11 +4,13 @@
 """`server update` of an install on MongoDB to the image in `DF_E2E_MIGRATION_TARGET_IMAGE`, with real Docker.
 
 Every test starts from an install made by the CLI of 0.41 and updates it with this CLI, as a customer does. With a
-PostgreSQL-only image (0.43 on) the update moves the data itself, after `prepare-source`; with one that still runs on
-MongoDB (0.42) the data is moved right after the update. See `conftest.py` for what the tests need.
+PostgreSQL-only image (0.43 on) the update moves the data itself, after `prepare-source`; with one newer than 0.43
+the update moves the data on the newest 0.43 release, then updates to the image. See `conftest.py` for what the
+tests need.
 """
 
 import os
+import re
 
 import pytest
 
@@ -16,7 +18,6 @@ from deepfellow.common.defaults import MONGO_ROLLBACK_ENV
 
 from .conftest import (
     MONGO_SERVER_IMAGE_042,
-    OLD_SERVER_IMAGE,
     TARGET_IMAGE_ENV_NAME,
     MongoInstall,
     TargetImage,
@@ -45,15 +46,6 @@ def _update_arguments(install: MongoInstall, target: TargetImage) -> list[str]:
     if target.local_image:
         arguments.append("--local-image")
     return arguments
-
-
-def _image_before_migration(target: TargetImage, image_before_update: str) -> str:
-    """The image the install runs on MongoDB once the migration is taken back or rolled back.
-
-    A PostgreSQL-only image moves the data as part of the update, so the install goes back to the image it had before
-    it; one that still runs on MongoDB moves it after the update, on the new image.
-    """
-    return image_before_update if target.postgres_only else target.image
 
 
 def _assert_on_postgres(install: MongoInstall, target: TargetImage) -> None:
@@ -86,14 +78,32 @@ def test_update_mongo_install_from_before_042_moves_data_to_postgres(
 
     # Assert
     _assert_on_postgres(mongo_install, target)
-    assert (PREPARE_SOURCE_STEP in updated.stdout) is target.postgres_only, output(updated)
+    assert PREPARE_SOURCE_STEP in updated.stdout, output(updated)
+    assert mongo_install.organization_ids() == [mongo_install.organization_id]
+
+
+def test_update_mongo_install_past_043_goes_through_043(mongo_install: MongoInstall, target: TargetImage) -> None:
+    # Arrange
+    if not target.through_waypoint:
+        pytest.skip(f"{target.image} isn't newer than 0.43: the update goes straight to it")
+    arguments = _update_arguments(mongo_install, target)
+
+    # Act
+    updated = mongo_install.cli.run(*arguments)
+
+    # Assert
+    _assert_on_postgres(mongo_install, target)
+    target_version = target.image.rpartition(":")[2].removeprefix("v")
+    assert re.search(rf"Update path: 0\.41\.0 → 0\.43\.\d+ → {re.escape(target_version)}", updated.stdout), output(
+        updated
+    )
+    assert PREPARE_SOURCE_STEP in updated.stdout, output(updated)
+    assert re.search(r"data moved to PostgreSQL on 0\.43\.\d+", updated.stdout), output(updated)
     assert mongo_install.organization_ids() == [mongo_install.organization_id]
 
 
 def test_update_mongo_install_on_042_moves_data_to_postgres(mongo_install: MongoInstall, target: TargetImage) -> None:
-    # Arrange
-    if not target.postgres_only:
-        pytest.skip(f"{target.image} still runs on MongoDB: updating a 0.42 install to it doesn't move the data")
+    # Arrange: an image that still runs on MongoDB is updated to without moving the data.
     mongo_install.cli.run(
         "server", "update",
         "--directory", str(mongo_install.directory),
@@ -123,7 +133,8 @@ def test_update_interrupted_during_cutover_leaves_install_on_mongo(
     # Assert
     assert interrupted.returncode == 130, output(interrupted)
     assert "still uses MongoDB" in interrupted.stdout, output(interrupted)
-    _assert_on_mongo(mongo_install, _image_before_migration(target, OLD_SERVER_IMAGE))
+    # `prepare-source` ran: 0.41 misreads the prepared data, so 0.42 is pinned instead.
+    _assert_on_mongo(mongo_install, MONGO_SERVER_IMAGE_042)
     assert not list(mongo_install.snapshot_directory.glob("mongo-*.archive"))
     assert mongo_install.organization_ids() == [mongo_install.organization_id]
 
@@ -142,5 +153,6 @@ def test_database_rollback_after_update_returns_to_mongo_data_of_migration(
     )
 
     # Assert
-    _assert_on_mongo(mongo_install, _image_before_migration(target, OLD_SERVER_IMAGE))
+    # `prepare-source` ran: 0.41 misreads the prepared data, so 0.42 is pinned instead.
+    _assert_on_mongo(mongo_install, MONGO_SERVER_IMAGE_042)
     assert mongo_install.organization_ids() == [mongo_install.organization_id]

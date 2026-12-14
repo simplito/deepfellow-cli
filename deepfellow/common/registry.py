@@ -159,6 +159,12 @@ def image_tag(image: str) -> str | None:
     return tag if name and separator and tag else None
 
 
+def version_label(image: str) -> str:
+    """Return the version of `image` as people write it (`0.43.2`), or the whole reference when it has no tag."""
+    tag = image_tag(image)
+    return tag.removeprefix("v") if tag else image
+
+
 @dataclass(frozen=True)
 class ImageRef:
     """An image reference split into its parts, as `parse_image` reads it.

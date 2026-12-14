@@ -38,13 +38,16 @@ from deepfellow.common.registry import (
     assert_not_downgrade,
     compare_versions,
     get_newest_image_tag,
+    image_tag,
     parse_image,
     parse_version,
     require_local_image_tag,
+    version_label,
     warn_version_check_skipped,
 )
 from deepfellow.common.state import state
 from deepfellow.common.system import run
+from deepfellow.common.version import parse_major_minor
 from deepfellow.server.database.migrate import (
     MigrationOptions,
     choose_postgres,
@@ -62,7 +65,6 @@ from deepfellow.server.utils.docker import (
     start_server,
     stop_server,
 )
-from deepfellow.server.utils.mongo_migration import is_legacy_mongo_install, migrate_mongo_to_app_user
 from deepfellow.server.utils.nightshift_migration import (
     add_nightshift_to_install,
     resolve_nightshift_addition,
@@ -71,6 +73,8 @@ from deepfellow.server.utils.nightshift_migration import (
 from deepfellow.server.utils.options import directory_option
 from deepfellow.server.utils.port_migration import migrate_port_bindings
 from deepfellow.server.utils.postgres_migration import (
+    MIGRATION_WAYPOINT_TAG,
+    MIGRATION_WAYPOINT_VERSION,
     ImageSupport,
     MigrationError,
     add_postgres_tls_envs,
@@ -94,11 +98,6 @@ from deepfellow.server.utils.validation import check_server_directory
 
 app = typer.Typer()
 
-OPTIONAL_MIGRATION_NOTICE = (
-    "DeepFellow Server on MongoDB is deprecated. From 0.43 it runs on PostgreSQL only, and `deepfellow server update` "
-    "moves the data then. This version can move it now, right after the update (optional); "
-    "`deepfellow server database check` tells whether the data is ready."
-)
 # Exit code of a run stopped by Ctrl-C or a termination signal, as a shell reports it.
 INTERRUPTED_EXIT_CODE = 130
 
@@ -142,21 +141,154 @@ def _resolve_image(
     return image
 
 
+def _image_version(image: str) -> tuple[int, int] | None:
+    """Return `(major, minor)` of `image`'s tag, or `None` when it can't be told (no version tag, a digest)."""
+    # Docker pulls by digest and ignores a tag next to it, so the tag says nothing about what runs.
+    tag = None if "@" in image else image_tag(image)
+    return parse_major_minor(tag) if tag else None
+
+
+def _waypoint_label() -> str:
+    return ".".join(str(part) for part in MIGRATION_WAYPOINT_VERSION)
+
+
+def _image_hub(image: str) -> str:
+    """Return `image` without its tag and digest, e.g. `mirror.example.com/df/deepfellow-server`."""
+    name = image.split("@", 1)[0]
+    tag = image_tag(name)
+    return name.removesuffix(f":{tag}") if tag else name
+
+
+def _migration_waypoint(directory: Path, image: str, local_image: bool) -> str | None:
+    """Return the image an install on MongoDB goes through to reach `image`; `None` when it goes straight there.
+
+    A release newer than the waypoint (0.43) has no tools to move the data from MongoDB, so the install
+    moves it on the waypoint release (`MIGRATION_WAYPOINT_TAG`) first, taken from the hub of `image`
+    (a mirror serves it too).
+    An `image` whose version can't be told goes straight there: the image check decides
+    (see `_refuse_unknown_image_without_migration()`). Changes nothing.
+
+    Raises:
+        typer.Exit: If `image` is a local build newer than the waypoint.
+    """
+    if get_db_backend(directory) == DB_BACKEND_POSTGRES:
+        return None
+    version = _image_version(image)
+    if version is None or version <= MIGRATION_WAYPOINT_VERSION:
+        return None
+    if local_image:
+        waypoint = _waypoint_label()
+        echo.error(
+            f"DeepFellow Server still runs on MongoDB, and only a {waypoint} release can move its data to PostgreSQL. "
+            f"Run `deepfellow server update` without `--local-image` first: it goes through {waypoint} and moves "
+            "the data. Then use the local image. Nothing was changed."
+        )
+        raise typer.Exit(1)
+    return f"{_image_hub(image)}:{MIGRATION_WAYPOINT_TAG}"
+
+
+def _refuse_unknown_image_without_migration(image: str, support: ImageSupport | None) -> None:
+    """Exit when an install on MongoDB would go to an image of unknown version that can't move its data.
+
+    Such an image may run on PostgreSQL only (newer than the waypoint): updating to it would leave the data
+    behind. `support` is `None` for an install on PostgreSQL.
+
+    Raises:
+        typer.Exit: If `image` has no version to compare and its check reports no migration.
+    """
+    if support is ImageSupport.NONE and _image_version(image) is None:
+        waypoint = _waypoint_label()
+        echo.error(
+            f"Can't tell the version of {image}, and it can't move DeepFellow Server's data from MongoDB, so it may "
+            f"run on PostgreSQL only. Use an image with a version tag: one newer than {waypoint} is reached "
+            f"through {waypoint}, which moves the data. Nothing was changed."
+        )
+        raise typer.Exit(1)
+
+
+def _waypoint_support(directory: Path, waypoint: str, image: str) -> ImageSupport:
+    """Pull the waypoint and the target, and check that the waypoint moves the data. Changes nothing.
+
+    The target is pulled here too, so a registry problem shows up before the data moves.
+
+    Raises:
+        typer.Exit: If a pull fails, or the waypoint image can't move the data as part of the update.
+    """
+    try:
+        run(["docker", "pull", waypoint], cwd=directory, raises=DockerError)
+    except DockerError as exc:
+        # Docker's own error is already on the terminal: the pull shows its progress, so its output isn't captured.
+        echo.error(
+            f"Unable to pull {waypoint}: DeepFellow Server's data moves from MongoDB to PostgreSQL on it, so its "
+            f"registry (or mirror) must have the {MIGRATION_WAYPOINT_TAG} tag. Nothing was changed."
+        )
+        reraise_if_debug(exc)
+    run(["docker", "pull", image], cwd=directory)
+    if _migration_support(directory, waypoint, local_image=False) is not ImageSupport.REQUIRED:
+        echo.error(
+            f"{waypoint} can't move DeepFellow Server's data from MongoDB to PostgreSQL, so the update can't go "
+            "through it. Nothing was changed."
+        )
+        raise typer.Exit(1)
+    return ImageSupport.REQUIRED
+
+
+def _update_from_waypoint(directory: Path, waypoint: str, image: str) -> None:
+    """Update an install that has just moved its data on the waypoint to `image`, restarting it without asking.
+
+    Nightshift was already added, if asked to, by the migration's last step; a restart leaves no migration
+    pending, so no warning about one is needed either.
+
+    Raises:
+        typer.Exit: If the update fails (the original error under --debug; a Ctrl-C is re-raised as it is),
+            after saying how to finish it: the data is on PostgreSQL, and a new `server update` does only the rest.
+    """
+    try:
+        _update_image(
+            directory,
+            image,
+            waypoint,
+            local_image=False,
+            nightshift_config=None,
+            had_nightshift=has_nightshift_service(directory),
+            ports_restricted=False,
+            restart=True,
+        )
+    except typer.Exit as exc:
+        if exc.exit_code == 0:
+            raise
+        _report_unfinished_update(waypoint, image)
+        reraise_if_debug(exc)
+    except KeyboardInterrupt:
+        _report_unfinished_update(waypoint, image)
+        raise
+    # The data has moved: whatever went wrong, the operator needs to know how to finish.
+    except Exception as exc:
+        _report_unfinished_update(waypoint, image)
+        reraise_if_debug(exc)
+
+
+def _report_unfinished_update(waypoint: str, image: str) -> None:
+    # `--tag` names an image of the default hub; one from elsewhere (a mirror) is named whole.
+    tag = image_tag(image)
+    target = f"--tag {tag}" if tag and _image_hub(image) == DF_SERVER_IMAGE_HUB else f"--image {image}"
+    echo.error(
+        f"The data is on PostgreSQL now, but the update from {version_label(waypoint)} to {version_label(image)} "
+        "didn't finish, and DeepFellow Server may be stopped. Fix the cause and run "
+        f"`deepfellow server update {target}` again: it does only the remaining update."
+    )
+
+
 def _report_if_up_to_date(
     directory: Path, image: str, current: str, had_nightshift: bool, services_skipped: bool = False
 ) -> bool:
     """Return whether the server already runs `image` and has nothing else to update, telling the user so.
 
     Trusts the running container, not `.env` alone: `.env` may point at an image that failed to pull
-    or was pulled but never started (restart declined). A legacy MongoDB install still needs the full
-    update for its migration, even on the newest image. `services_skipped` says the bundled services
+    or was pulled but never started (restart declined). `services_skipped` says the bundled services
     could have been upgraded but weren't.
     """
-    up_to_date = (
-        current == image
-        and not is_legacy_mongo_install(directory)
-        and get_running_service_image("server", directory) == image
-    )
+    up_to_date = current == image and get_running_service_image("server", directory) == image
     if up_to_date:
         services = "; bundled services not upgraded" if services_skipped else ""
         echo.success(f"DeepFellow Server is already up to date ({image.rsplit(':', 1)[-1]}{services}).")
@@ -197,14 +329,8 @@ def _sync_pull_policy(directory: Path, local_image: bool) -> None:
         save_compose_file(compose, compose_file)
 
 
-def _warn_migrations_pending_restart(
-    *, mongo_migrated: bool, ports_restricted: bool, postgres_tls_pending: bool = False
-) -> None:
+def _warn_migrations_pending_restart(*, ports_restricted: bool, postgres_tls_pending: bool = False) -> None:
     """Warn about every migration `update` applied that only takes effect once the server restarts."""
-    if mongo_migrated:
-        echo.warning(
-            "DeepFellow Server keeps using MongoDB's root account until it is restarted (`deepfellow server restart`)."
-        )
     if ports_restricted:
         echo.warning(
             "MongoDB and other internal services stay published on all network interfaces until the "
@@ -220,8 +346,8 @@ def _warn_migrations_pending_restart(
 def _migration_support(directory: Path, image: str, local_image: bool) -> ImageSupport | None:
     """Return what updating a MongoDB install to `image` means for its data; `None` for an install on PostgreSQL.
 
-    `REQUIRED` (a PostgreSQL-only image) moves the data as part of the update, `OPTIONAL` offers to,
-    `NONE` leaves it on MongoDB. The image is pulled to check it; the install itself isn't changed.
+    `REQUIRED` (a PostgreSQL-only image) moves the data as part of the update; any other value leaves
+    it on MongoDB. The image is pulled to check it; the install itself isn't changed.
     """
     if get_db_backend(directory) == DB_BACKEND_POSTGRES:
         return None
@@ -235,11 +361,16 @@ def _migration_support(directory: Path, image: str, local_image: bool) -> ImageS
 
 
 def _confirm_migration(
-    directory: Path, current: str, migrate_database: bool, options: MigrationOptions
+    directory: Path,
+    current: str,
+    migrate_database: bool,
+    options: MigrationOptions,
+    update_path: tuple[str, ...] = (),
 ) -> MigrationOptions:
     """Print the migration's pre-flight summary, ask to go ahead and which PostgreSQL to use. Changes nothing.
 
     The global --yes doesn't answer: a non-interactive run goes ahead only with --migrate-database.
+    An `update_path` of more than one step (through the waypoint) is shown first, and asked about once.
 
     Returns:
         `options` with the PostgreSQL chosen (local or external) and whether the cutover may delete
@@ -250,7 +381,7 @@ def _confirm_migration(
             lacks --migrate-database (1).
     """
     try:
-        preflight(directory, options.snapshot_dir, previous_image=current)
+        preflight(directory, options.snapshot_dir, previous_image=current, update_path=update_path)
     except MigrationError as exc:
         echo.error(f"{exc} Nothing was changed.")
         reraise_if_debug(exc)
@@ -261,50 +392,15 @@ def _confirm_migration(
                 "unattended. Nothing was changed."
             )
             raise typer.Exit(1)
-        if not echo.confirm("Update and move the data to PostgreSQL now?", default=False, ignore_yes=True):
+        question = (
+            f"Update through {version_label(update_path[1])} and move the data to PostgreSQL now?"
+            if update_path
+            else "Update and move the data to PostgreSQL now?"
+        )
+        if not echo.confirm(question, default=False, ignore_yes=True):
             echo.info("Update cancelled; nothing was changed.")
             raise typer.Exit(0)
     return _choose_postgres_target(directory, options)
-
-
-def _offer_migration(directory: Path, migrate_database: bool, options: MigrationOptions) -> MigrationOptions | None:
-    """On an update to an image that can move the data but still runs on MongoDB, offer the move. Changes nothing.
-
-    Says that MongoDB is deprecated, then asks (default No). The global --yes doesn't answer: a
-    non-interactive run moves the data only with --migrate-database, and otherwise just updates.
-    When the move is wanted, prints the pre-flight summary and asks which PostgreSQL to use.
-
-    Returns:
-        `options` with the PostgreSQL chosen, or `None` to update without moving the data.
-
-    Raises:
-        typer.Exit: If the snapshot doesn't fit, or a non-interactive run may not delete what PostgreSQL
-            holds from an earlier migration (no --wipe-postgres).
-    """
-    echo.warning(OPTIONAL_MIGRATION_NOTICE)
-    if not migrate_database:
-        if state.non_interactive:
-            echo.info(
-                "Updating without moving the data: pass --migrate-database to move it as part of the update, or run "
-                "`deepfellow server database migrate` later."
-            )
-            return None
-        if not echo.confirm("Move the data to PostgreSQL now, right after the update?", default=False, ignore_yes=True):
-            echo.info("The data stays in MongoDB. Move it later with `deepfellow server database migrate`.")
-            return None
-    try:
-        preflight(directory, options.snapshot_dir)
-    except MigrationError as exc:
-        echo.error(f"{exc} Nothing was changed.")
-        reraise_if_debug(exc)
-    try:
-        return _choose_postgres_target(directory, options)
-    except typer.Exit as exc:
-        # A person declined deleting what PostgreSQL holds: the update itself can still go ahead.
-        if exc.exit_code != 0:
-            raise
-        echo.info("Updating without moving the data.")
-        return None
 
 
 def _choose_postgres_target(directory: Path, options: MigrationOptions) -> MigrationOptions:
@@ -335,31 +431,20 @@ def _update_with_migration(
     local_image: bool,
     nightshift_config: NightshiftConfig | None,
     options: MigrationOptions,
+    final: bool = True,
     *,
     services_changed: bool = False,
     server_was_running: bool = False,
 ) -> None:
     """Update a MongoDB install to a PostgreSQL-only image, moving its data (see `run_migration()`).
 
-    Nightshift, when being added, is added only once the install is on PostgreSQL. Upgraded bundled services left
-    the server stopped: a failed move of the data starts it again only if it ran before.
+    Nightshift, when being added, is added only once the install is on PostgreSQL. `final` is false
+    when the image is the waypoint and another update follows. Upgraded bundled services left the
+    server stopped: a failed move of the data starts it again only if it ran before.
 
     Raises:
-        typer.Exit: If MongoDB's root account can't be switched first, or the migration fails.
+        typer.Exit: If the migration fails.
     """
-    # The migration keeps the MongoDB settings for a rollback; those of a local MongoDB need its own account.
-    if is_legacy_mongo_install(directory) and not migrate_mongo_to_app_user(directory):
-        server = (
-            "DeepFellow Server, stopped for the upgrade of the bundled services, keeps its previous version on "
-            "MongoDB; `deepfellow server start` starts it"
-            if services_changed
-            else "DeepFellow Server still runs its previous version on MongoDB"
-        )
-        echo.error(
-            "The update stopped before moving the data: MongoDB still uses its root account for DeepFellow Server. "
-            f"{server}; fix the cause and run `deepfellow server update` again."
-        )
-        raise typer.Exit(1)
 
     def finish(directory: Path) -> None:
         if nightshift_config is not None:
@@ -370,36 +455,15 @@ def _update_with_migration(
     run_migration(
         directory,
         options,
-        prepare=True,
         new_image=image,
         pull=not local_image,
         finish=finish,
         server_stopped=services_changed and server_was_running,
     )
-    echo.success("DeepFellow Server updated.")
-
-
-def _start_with_nightshift(directory: Path) -> None:
-    start_server(directory)
-    reconcile_nightshift_running_state(directory)
-
-
-def _migrate_after_update(directory: Path, options: MigrationOptions) -> None:
-    """Move the data of a MongoDB install that now runs an image which can migrate but doesn't require it.
-
-    Runs on the installed image (no `prepare-source`: the server applied the MongoDB migrations at its
-    start). A failed step puts the install back on MongoDB, on the updated image (see `run_migration()`).
-
-    Raises:
-        typer.Exit: If MongoDB still uses its root account, or the migration fails.
-    """
-    if is_legacy_mongo_install(directory):
-        echo.error(
-            "The data wasn't moved: MongoDB still uses its root account for DeepFellow Server. DeepFellow Server "
-            "runs the new version on MongoDB; fix the cause and run `deepfellow server update` again."
-        )
-        raise typer.Exit(1)
-    run_migration(directory, options, prepare=False, finish=_start_with_nightshift)
+    if final:
+        echo.success("DeepFellow Server updated.")
+    else:
+        echo.success(f"DeepFellow Server's data moved to PostgreSQL on {version_label(image)}.")
 
 
 def _runs_bundled_services(image: str) -> bool:
@@ -606,15 +670,14 @@ def _run_service_upgrade(
     return _upgrade_bundled_services(directory, plan, snapshot_dir), server_was_running
 
 
-def _restart_choice(migration_follows: bool, services_changed: bool, server_was_running: bool) -> bool | None:
+def _restart_choice(services_changed: bool, server_was_running: bool) -> bool | None:
     """Return whether the update restarts the server, `None` to ask.
 
-    A move of the data that follows needs the server restarted on the new image first: its start applies the MongoDB
-    migrations. Upgraded services left the server stopped: it is started again, without asking, only if it ran.
+    Upgraded services left the server stopped: it is started again, without asking, only if it ran.
     """
-    if migration_follows or (services_changed and server_was_running):
-        return True
-    return False if services_changed else None
+    if not services_changed:
+        return None
+    return server_was_running
 
 
 @contextmanager
@@ -661,9 +724,6 @@ def _update_image(
     if nightshift_config is not None and nightshift_config.docker_compose:
         services.append("rabbitmq")
     run(["docker", "compose", "pull", *services], cwd=directory)
-    # Installs from before the least-privilege MongoDB account still connect as MongoDB's root.
-    # The root account is kept, so the running server works until the restart below switches it.
-    mongo_migrated = is_legacy_mongo_install(directory) and migrate_mongo_to_app_user(directory)
     echo.success("DeepFellow Server updated.")
     if restart if restart is not None else echo.confirm("Do you want to restart the server?", default=True):
         stop_server(directory)
@@ -677,7 +737,6 @@ def _update_image(
             added = "Nightshift and the local RabbitMQ were" if nightshift_config.docker_compose else "Nightshift was"
             echo.warning(f"{added} added but won't run until `deepfellow server start`.")
         _warn_migrations_pending_restart(
-            mongo_migrated=mongo_migrated,
             ports_restricted=ports_restricted,
             postgres_tls_pending=postgres_tls_pending,
         )
@@ -709,11 +768,13 @@ def update_server(
     postgres_password: str = "",
     skip_service_upgrade: bool = False,
 ) -> None:
-    """Update DeepFellow Server; on an install still on MongoDB, move its data to PostgreSQL too or offer to.
+    """Update DeepFellow Server; on an install still on MongoDB, move its data to PostgreSQL too.
 
-    A PostgreSQL-only version (0.43 on) requires the move; a version that can move the data but
-    still runs on MongoDB (0.42) offers it, after the update. The bundled services are offered an
-    upgrade to the versions this CLI bundles, run before the server image changes.
+    A PostgreSQL-only version (0.43 on) requires the move; a version that still runs on MongoDB is
+    updated to without it. A version newer than 0.43 has no tools to move it, so the install goes
+    through the newest 0.43 release first: it moves the data there, then updates to that version.
+    The bundled services are offered an upgrade to the versions this CLI bundles, run before the
+    server image changes.
 
     Plain defaults, so other commands (e.g. `deepfellow update`) can call it without Typer's.
 
@@ -727,8 +788,7 @@ def update_server(
         rabbitmq_url: An existing RabbitMQ for Nightshift.
         rabbitmq_username: RabbitMQ username for Nightshift.
         rabbitmq_password: RabbitMQ password for Nightshift.
-        migrate_database: Move the data to PostgreSQL without asking (needed when non-interactive; for a
-            version that still runs on MongoDB, the only way to move it in a non-interactive run).
+        migrate_database: Move the data to PostgreSQL without asking (needed when non-interactive).
         wipe_postgres: Let that move delete what PostgreSQL holds from an earlier one.
         allow_drift: Let that move's cutover leave out what changed in MongoDB since the snapshot.
         skip_unmappable: Let that move leave out what can't be mapped to PostgreSQL.
@@ -756,8 +816,19 @@ def update_server(
     track_registry = image is None and not tag
     current = str(values["df_server_image"])
     image = _resolve_image(image, tag, current, local_image, skip_version_check)
-    support = _migration_support(directory, image, local_image)
+    waypoint = _migration_waypoint(directory, image, local_image)
+    support = (
+        _waypoint_support(directory, waypoint, image)
+        if waypoint is not None
+        else _migration_support(directory, image, local_image)
+    )
+    _refuse_unknown_image_without_migration(image, support)
     migrating = support is ImageSupport.REQUIRED
+    if migrate_database and support is not None and not migrating:
+        echo.warning(
+            f"{version_label(image)} still runs on MongoDB, so this update doesn't move the data and "
+            "--migrate-database is ignored. An update to 0.43 or newer moves it."
+        )
     migration_options = MigrationOptions(
         allow_drift=allow_drift,
         skip_unmappable=skip_unmappable,
@@ -773,12 +844,10 @@ def update_server(
     if migrating:
         # After a migration cut off with its new image pinned, the image from before it.
         previous_image = pre_migration_image(directory)
-        migration_options = _confirm_migration(directory, previous_image, migrate_database, migration_options)
-    # Asked before anything is written, too; the move itself runs after the update, on the updated image.
-    optional_migration = (
-        _offer_migration(directory, migrate_database, migration_options) if support is ImageSupport.OPTIONAL else None
-    )
-
+        update_path = (previous_image, waypoint, image) if waypoint is not None else ()
+        migration_options = _confirm_migration(
+            directory, previous_image, migrate_database, migration_options, update_path
+        )
     # Every question about adding Nightshift/RabbitMQ is asked here, before anything is written or
     # pulled, so declining or aborting leaves the install as it was.
     had_nightshift = has_nightshift_service(directory)
@@ -791,10 +860,10 @@ def update_server(
         local_image=local_image,
         skip_service_upgrade=skip_service_upgrade,
         # MongoDB's data moving to PostgreSQL stays on the version it was taken from.
-        include_mongo=support is not None and not migrating and optional_migration is None,
+        include_mongo=support is not None and not migrating,
         previous_image=previous_image,
         snapshot_dir=snapshot_dir,
-        migration_follows=migrating or optional_migration is not None,
+        migration_follows=migrating,
     )
 
     _sync_pull_policy(directory, local_image)
@@ -809,6 +878,20 @@ def update_server(
         directory, services.plan, image, local_image, nightshift_config, snapshot_dir
     )
 
+    if migrating and waypoint is not None:
+        _update_with_migration(
+            directory,
+            waypoint,
+            False,
+            nightshift_config,
+            migration_options,
+            final=False,
+            services_changed=services_changed,
+            server_was_running=server_was_running,
+        )
+        # `_update_image()` warns about a declined Nightshift, so unlike the single-step update below, not here.
+        _update_from_waypoint(directory, waypoint, image)
+        return
     if migrating:
         _update_with_migration(
             directory,
@@ -845,11 +928,9 @@ def update_server(
                 nightshift_config,
                 had_nightshift,
                 ports_restricted,
-                _restart_choice(optional_migration is not None, services_changed, server_was_running),
+                _restart_choice(services_changed, server_was_running),
                 postgres_tls_pending=postgres_tls_pending,
             )
-    if optional_migration is not None:
-        _migrate_after_update(directory, optional_migration)
 
 
 @app.command()
@@ -892,9 +973,9 @@ def update(
         False,
         "--migrate-database",
         help=(
-            "Don't ask: on an install still on MongoDB, move the data to PostgreSQL as part of the update - "
-            "required by versions that run on PostgreSQL only, optional before (--yes doesn't answer it; "
-            "non-interactive, the data is moved only with this flag)."
+            "Don't ask before moving the data of an install still on MongoDB to PostgreSQL as part of the update "
+            "(a version newer than 0.43 is reached through 0.43). --yes doesn't answer that question: a "
+            "non-interactive update that moves the data needs this flag."
         ),
     ),
     wipe_postgres: bool = typer.Option(

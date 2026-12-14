@@ -15,6 +15,7 @@ from deepfellow.common.docker import DockerError, load_compose_file, save_compos
 from deepfellow.server.database.rollback import rollback, rollback_database
 from deepfellow.server.utils.postgres_migration import (
     MONGO_ROLLBACK_ENV,
+    MONGO_ROLLBACK_SERVICE,
     POSTGRES_ROLLBACK_ENV,
     MigrationError,
     assert_mongo_volume_kept,
@@ -276,7 +277,9 @@ def test_rollback_database_refused_when_mongo_volume_check_fails(
 def test_assert_mongo_volume_kept_skips_external_mongo(
     mock_resolve_volume: Mock, mock_volume_exists: Mock, migrated_install: Path
 ) -> None:
+    # A migration from an external MongoDB keeps no `mongo` service.
     (migrated_install / MONGO_ROLLBACK_ENV).write_text("DF_MONGO_URL=mongo.example:27017\n")
+    (migrated_install / MONGO_ROLLBACK_SERVICE).unlink()
 
     assert_mongo_volume_kept(migrated_install)
 

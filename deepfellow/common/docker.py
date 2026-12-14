@@ -112,7 +112,7 @@ def save_compose_file(
     file_info: str = "Docker Compose configuration",
 ) -> None:
     """Saves Docker Compose configuration to YAML file."""
-    # Atomic: a signal mid-write (e.g. SIGTERM during `server database migrate`) must not truncate it.
+    # Atomic: a signal mid-write (e.g. SIGTERM during the migration of `server update`) must not truncate it.
     write_file_atomically(compose_file, yaml.dump(compose_dict, default_flow_style=False, sort_keys=False, width=1000))
     msg = echo.debug if quiet else echo.info
     remove_old_docker_compose(compose_file)
