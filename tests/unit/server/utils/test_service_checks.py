@@ -23,6 +23,7 @@ from deepfellow.server.utils.service_checks import (
     milvus_snapshot,
     mongo_snapshot,
     qdrant_snapshot,
+    run_mongosh,
     set_mongo_fcv,
 )
 
@@ -857,3 +858,78 @@ def test_falkordb_save_raises_when_not_ok(mock_run: mock.MagicMock, tmp_path: Pa
         falkordb_save(tmp_path)
 
     assert str(exc_info.value) == "falkordb: SAVE answered ''"
+
+
+MONGOSH = ["docker", "compose", "exec", "-T", "mongo", "mongosh", "--quiet"]
+
+
+@mock.patch("deepfellow.server.utils.service_checks.run", return_value="DFJSON {}\n")
+def test_run_mongosh_passes_wrapped_statements_on_stdin_and_returns_output(mock_run: mock.MagicMock, tmp_path: Path):
+    # Act
+    result = run_mongosh(tmp_path, ["a();", "b();"])
+
+    # Assert
+    assert result == "DFJSON {}\n"
+    assert mock_run.call_count == 1
+    assert mock_run.call_args == mock.call(
+        MONGOSH,
+        cwd=tmp_path,
+        raises=ServiceCheckError,
+        capture_output=True,
+        input=(
+            "try {\n  a();\n  b();\n} catch (error) {\n"
+            '  process.stderr.write(String(error.message) + "\\n");\n  quit(1);\n}\n'
+        ),
+        timeout=None,
+    )
+
+
+@mock.patch("deepfellow.server.utils.service_checks.run", return_value="")
+def test_run_mongosh_limits_mongosh_inside_the_container(mock_run: mock.MagicMock, tmp_path: Path):
+    # Act
+    run_mongosh(tmp_path, ["a();"], timeout=60)
+
+    # Assert
+    assert mock_run.call_count == 1
+    assert mock_run.call_args.args[0] == [
+        "docker",
+        "compose",
+        "exec",
+        "-T",
+        "mongo",
+        "timeout",
+        "60",
+        "mongosh",
+        "--quiet",
+    ]
+    assert mock_run.call_args.kwargs["timeout"] == 90
+
+
+@mock.patch(
+    "deepfellow.server.utils.service_checks.run", side_effect=subprocess.TimeoutExpired(cmd="docker", timeout=90)
+)
+def test_run_mongosh_raises_the_callers_error_when_exec_does_not_return(mock_run: mock.MagicMock, tmp_path: Path):
+    # Act
+    with pytest.raises(RuntimeError) as exc_info:
+        run_mongosh(tmp_path, ["a();"], raises=RuntimeError, timeout=60)
+
+    # Assert
+    assert str(exc_info.value) == "mongosh didn't finish within 60 s"
+
+
+@mock.patch("deepfellow.server.utils.service_checks.run", return_value=None)
+def test_run_mongosh_returns_empty_output_when_nothing_was_captured(mock_run: mock.MagicMock, tmp_path: Path):
+    # Act
+    result = run_mongosh(tmp_path, ["a();"])
+
+    # Assert
+    assert result == ""
+
+
+@mock.patch("deepfellow.server.utils.service_checks.run", return_value="")
+def test_run_mongosh_passes_the_callers_error_to_run(mock_run: mock.MagicMock, tmp_path: Path):
+    # Act
+    run_mongosh(tmp_path, ["a();"], raises=RuntimeError)
+
+    # Assert
+    assert mock_run.call_args.kwargs["raises"] is RuntimeError

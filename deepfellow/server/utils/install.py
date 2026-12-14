@@ -570,8 +570,8 @@ def refuse_mongo_reinstall(directory: Path) -> None:
     """Refuse to reinstall over an install whose data is still in MongoDB. Changes nothing.
 
     New installs are on PostgreSQL; a reinstall would leave that data behind. An install without
-    `DF_DB_BACKEND` but with `DF_MONGO_*` settings is from before PostgreSQL, so on MongoDB. Such an
-    install keeps working on MongoDB; moving it is optional until `server update` does it (0.43).
+    `DF_DB_BACKEND` but with `DF_MONGO_*` settings is from before PostgreSQL, so on MongoDB.
+    `server update` moves its data to PostgreSQL.
 
     Raises:
         InstallError: If `directory` holds an install that isn't on PostgreSQL.
@@ -582,9 +582,7 @@ def refuse_mongo_reinstall(directory: Path) -> None:
         return
     raise InstallError(
         f"This install's data is in MongoDB ({directory.as_posix()}); reinstalling would leave it behind. "
-        "It keeps working on MongoDB: update it with `deepfellow server update`. To move the data to PostgreSQL "
-        "now, run `deepfellow server database migrate` (optional in this version; from 0.43 "
-        "`deepfellow server update` moves it)."
+        "Update it with `deepfellow server update` instead, which moves the data to PostgreSQL."
     )
 
 

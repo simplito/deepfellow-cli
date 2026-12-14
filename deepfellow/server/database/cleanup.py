@@ -99,7 +99,7 @@ def cleanup_database(directory: Path, *, force: bool = False, snapshot_dir: Path
     if not on_postgres and not reports:
         echo.error(
             "DeepFellow Server still uses MongoDB, so its data is not cleaned up. "
-            "`deepfellow server database migrate` moves it to PostgreSQL (from 0.43 `deepfellow server update` does)."
+            "`deepfellow server update` moves it to PostgreSQL."
         )
         raise typer.Exit(1)
     if not (volume or kept_files or reports):

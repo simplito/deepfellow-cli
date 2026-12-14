@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
-"""Moving a server install between MongoDB and PostgreSQL (`server database migrate` / `rollback`).
+"""Moving a server install between MongoDB and PostgreSQL (`server update` / `server database rollback`).
 
 Every step that touches data runs in a one-off container of the installed server image
 (`docker compose run --rm --no-deps -T server ...`), so it reaches the same databases with the same
@@ -46,7 +46,6 @@ from deepfellow.common.defaults import (
     MONGO_ROLLBACK_ENV,
     MONGO_ROLLBACK_SERVICE,
     POSTGRES_ENV_KEYS,
-    POSTGRES_IMAGE,
     POSTGRES_ROLLBACK_ENV,
     POSTGRES_TLS_ENV_KEYS,
     POSTGRES_WRITTEN_MARKER,
@@ -77,6 +76,14 @@ SNAPSHOT_REPORT_SUFFIX = ".report.txt"
 # The last DeepFellow Server release that runs on MongoDB, which a rollback runs (see `mongo_rollback_image()`).
 LAST_MONGO_SERVER_VERSION = (0, 42)
 LAST_MONGO_SERVER_TAG = "v0.42.0"
+# The last DeepFellow Server release with the migration tools: an install on MongoDB goes through it
+# to any newer release (see `server update`). The update skips the CLI-compatibility check for it, so a newer
+# CLI drives the migration on this fixed image: while this path exists, the CLI side of the migration
+# (prepare-source, snapshot, cutover) must stay compatible with the 0.43 image.
+MIGRATION_WAYPOINT_VERSION = (0, 43)
+# The waypoint's tag: fixed, not looked up in the registry, so it is pulled from any hub (a mirror behind
+# `docker login`, a plain `registry:2`, one over HTTP) and is always the image the CLI was checked against.
+MIGRATION_WAYPOINT_TAG = "v0.43.0"
 # Kept with the MongoDB settings in `mongo-rollback.env`: the image a rollback pins again, and the snapshot.
 PREVIOUS_IMAGE_KEY = "DF_SERVER_IMAGE"
 SNAPSHOT_KEY = "DF_MONGO_SNAPSHOT"
@@ -104,8 +111,6 @@ _EXIT_POSTGRES_NO_CREATE = 3
 
 _DISPOSABLE_MONGO_USER = "snapshotcheck"
 _DISPOSABLE_MONGO_READY_SECONDS = 120
-_DISPOSABLE_POSTGRES_USER = "dryrun"
-_DISPOSABLE_POSTGRES_READY_SECONDS = 120
 _DATABASE_ENV_PREFIXES = ("DF_DB_BACKEND=", "DF_MONGO_", "DF_POSTGRES_")
 _DB_BACKEND_ENV = "DF_DB_BACKEND=${DF_DB_BACKEND}"
 _POSTGRES_TLS_ENVS = [
@@ -114,11 +119,11 @@ _POSTGRES_TLS_ENVS = [
 
 
 class ImageSupport(Enum):
-    """What a server image offers a MongoDB install: no migration, an optional one, or a required one."""
+    """What a server image means for a MongoDB install: it can't migrate, can but runs on MongoDB, or requires it."""
 
     # It lacks the migration scripts or the MongoDB tools.
     NONE = "none"
-    # It has them and still runs on MongoDB (0.42): the migration is the operator's choice.
+    # It has them and still runs on MongoDB (0.42): `server update` updates to it without moving the data.
     OPTIONAL = "optional"
     # It runs on PostgreSQL only (0.43 on): updating a MongoDB install to it includes the migration.
     REQUIRED = "required"
@@ -291,18 +296,36 @@ def pre_migration_image(directory: Path) -> str:
     return pinned
 
 
+def _kept_mongo_service(directory: Path) -> dict[str, Any]:
+    """Return the `mongo` service the migration kept in `mongo-rollback.yaml`, `{}` without one."""
+    kept = load_compose_file(directory / MONGO_ROLLBACK_SERVICE) or {}
+    return kept if DB_BACKEND_MONGO in kept else {}
+
+
+def kept_mongo_is_local(directory: Path) -> bool:
+    """Whether the MongoDB a migration kept for a rollback was local, i.e. has a kept `mongo` volume.
+
+    The migration keeps a local one's `mongo` service in `mongo-rollback.yaml`, so that file tells, whatever
+    accounts it uses: a local MongoDB from before cli#283 runs on the server's account as root and has no
+    `DF_MONGO_INITDB_ROOT_USERNAME`. Without that file, a root account of its own in `mongo-rollback.env` tells.
+    """
+    if _kept_mongo_service(directory):
+        return True
+    mongo_file = directory / MONGO_ROLLBACK_ENV
+    return mongo_file.is_file() and bool(read_env_file(mongo_file).get("DF_MONGO_INITDB_ROOT_USERNAME"))
+
+
 def assert_mongo_volume_kept(directory: Path) -> None:
     """Check that the MongoDB data volume a rollback goes back to still exists.
 
-    Only a local MongoDB (its kept settings have a root account) has a volume. Were it removed since
+    Only a local MongoDB has a volume (see `kept_mongo_is_local()`). Were it removed since
     the migration (e.g. with `docker volume rm`), Compose would create an empty one and DeepFellow
     Server would start healthy on no data. Changes nothing.
 
     Raises:
         MigrationError: If the volume is gone, or its existence can't be confirmed.
     """
-    mongo_env = read_env_file(directory / MONGO_ROLLBACK_ENV)
-    if not mongo_env.get("DF_MONGO_INITDB_ROOT_USERNAME"):
+    if not kept_mongo_is_local(directory):
         return
     volume_name = resolve_compose_volume_name(directory, DB_BACKEND_MONGO)
     if volume_name is None:
@@ -360,9 +383,7 @@ def kept_database_volumes(directory: Path) -> list[str]:
     remove it; its credentials are only in `<backend>-rollback.env`. An external database has no volume.
     """
     kept = []
-    mongo_file = directory / MONGO_ROLLBACK_ENV
-    # Only a local MongoDB has its own root account.
-    if mongo_file.is_file() and read_env_file(mongo_file).get("DF_MONGO_INITDB_ROOT_USERNAME"):
+    if (directory / MONGO_ROLLBACK_ENV).is_file() and kept_mongo_is_local(directory):
         kept.append(DB_BACKEND_MONGO)
     if _kept_postgres_is_local(directory):
         kept.append(DB_BACKEND_POSTGRES)
@@ -545,10 +566,10 @@ def _check_image(directory: Path, image: str | None = None) -> int:
 
 
 def image_support(directory: Path, image: str | None = None) -> ImageSupport:
-    """Return what `image` (default: the installed one) offers a MongoDB install: no, optional or required migration.
+    """Return what `image` (default: the installed one) means for a MongoDB install (see `ImageSupport`).
 
-    A PostgreSQL-only image (required) migrates with `prepare-source`: it no longer applies the MongoDB
-    migrations itself. An image that still runs on MongoDB (optional) applies them at startup.
+    A PostgreSQL-only image (`REQUIRED`) migrates with `prepare-source`: it no longer applies the MongoDB
+    migrations itself. An image that still runs on MongoDB (`OPTIONAL`, 0.42) applies them at startup.
 
     Raises:
         MigrationError: If the check can't run (e.g. the image isn't pulled yet).
@@ -559,35 +580,6 @@ def image_support(directory: Path, image: str | None = None) -> ImageSupport:
     if returncode == _EXIT_IMAGE_NOT_POSTGRES_ONLY:
         return ImageSupport.OPTIONAL
     return ImageSupport.NONE
-
-
-def is_postgres_only_image(directory: Path, image: str) -> bool:
-    """Whether `image` runs on PostgreSQL only, so updating a MongoDB install to it includes the migration.
-
-    Such an image migrates with `prepare-source`: it no longer applies the MongoDB migrations itself.
-
-    Raises:
-        MigrationError: If the check can't run (e.g. the image isn't pulled yet).
-    """
-    return image_support(directory, image) is ImageSupport.REQUIRED
-
-
-def assert_image_supports_migration(directory: Path) -> bool:
-    """Check that the installed server image ships the migration scripts and the MongoDB tools.
-
-    Returns:
-        Whether the image needs `prepare-source` before the snapshot (a PostgreSQL-only image).
-
-    Raises:
-        MigrationError: If the image predates the migration, or the check itself can't run.
-    """
-    support = image_support(directory)
-    if support is ImageSupport.NONE:
-        raise MigrationError(
-            "The installed DeepFellow Server image can't migrate to PostgreSQL. "
-            "Run `deepfellow server update` first: it updates the image and moves the data or offers to."
-        )
-    return support is ImageSupport.REQUIRED
 
 
 def prepare_source(directory: Path) -> None:
@@ -742,86 +734,6 @@ def _wait_for_mongo(name: str) -> None:
     raise MigrationError("The temporary MongoDB for the snapshot check did not start in time.")
 
 
-@contextmanager
-def disposable_postgres(network: str) -> Iterator[dict[str, str]]:
-    """Run a temporary, unpublished PostgreSQL on the install's network; removed with its data on exit whatever happens.
-
-    For a dry run on an install that has no PostgreSQL yet: the dry run needs one to build its
-    temporary schema in, and this one changes nothing of the install.
-
-    Args:
-        network: The install's Docker network.
-
-    Yields:
-        The server's `DF_POSTGRES_*` variables for the temporary instance, with a random password.
-
-    Raises:
-        MigrationError: If it doesn't start.
-    """
-    name = f"df-dry-run-postgres-{generate_password(8).lower()}"
-    password = generate_password(24)
-    credentials = {
-        "POSTGRES_USER": _DISPOSABLE_POSTGRES_USER,
-        "POSTGRES_PASSWORD": password,
-        "POSTGRES_DB": DF_POSTGRES_DB,
-    }
-    try:
-        try:
-            run(
-                [
-                    "docker",
-                    "run",
-                    "-d",
-                    "--rm",
-                    "--name",
-                    name,
-                    "--network",
-                    network,
-                    *[arg for key in credentials for arg in ("-e", key)],
-                    POSTGRES_IMAGE,
-                ],
-                raises=MigrationError,
-                extra_env=credentials,
-                capture_output=True,
-            )
-        except MigrationError as exc:
-            raise MigrationError(f"Unable to start a temporary PostgreSQL for the dry run: {exc}") from exc
-        _wait_for_postgres(name)
-        yield {
-            "DF_POSTGRES_URL": f"{name}:5432",
-            "DF_POSTGRES_USER": _DISPOSABLE_POSTGRES_USER,
-            "DF_POSTGRES_PASSWORD": password,
-            "DF_POSTGRES_DB": DF_POSTGRES_DB,
-        }
-    finally:
-        try:
-            run(["docker", "rm", "-f", "-v", name], raises=MigrationError, capture_output=True)
-        except MigrationError as exc:
-            echo.warning(
-                f"Unable to remove the temporary PostgreSQL container '{name}' - "
-                f"remove it with `docker rm -f -v {name}`."
-            )
-            echo.debug(str(exc))
-
-
-def _wait_for_postgres(name: str) -> None:
-    """Wait until the temporary PostgreSQL accepts TCP connections.
-
-    Over TCP, not the socket: during its first start the image runs an init-only server that
-    listens on the socket alone, which must not be mistaken for the real one.
-    """
-    ready = ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", _DISPOSABLE_POSTGRES_USER]
-    deadline = time.monotonic() + _DISPOSABLE_POSTGRES_READY_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            run(ready, raises=MigrationError, capture_output=True)
-        except MigrationError:
-            time.sleep(1)
-        else:
-            return
-    raise MigrationError("The temporary PostgreSQL for the dry run did not start in time.")
-
-
 def take_snapshot(directory: Path, snapshot_dir: Path) -> Path:
     """Dump the install's MongoDB into `snapshot_dir` and verify the dump in a disposable MongoDB.
 
@@ -935,24 +847,19 @@ def _give_snapshot_to_host_user(directory: Path, snapshot_dir: Path, files: Sequ
         echo.debug(str(exc))
 
 
-def rehearse_migration(
-    directory: Path, skip_unmappable: bool, report: Path | None = None, postgres_env: Mapping[str, str] | None = None
-) -> None:
+def rehearse_migration(directory: Path, skip_unmappable: bool, report: Path | None = None) -> None:
     """Run the migration into a temporary PostgreSQL schema (dry run).
 
     Args:
         directory: The server install directory.
         skip_unmappable: Pass `--skip-unmappable`.
         report: File its output is also appended to.
-        postgres_env: `DF_POSTGRES_*` of another PostgreSQL than the install's, e.g. a `disposable_postgres()`.
 
     Raises:
         MigrationError: If it fails.
     """
     args = ["migrate", "--dry-run"] + (["--skip-unmappable"] if skip_unmappable else [])
-    run_server_script(
-        directory, "dry run", _server_script("migrate_mongo_to_postgres", *args), env=postgres_env, report=report
-    )
+    run_server_script(directory, "dry run", _server_script("migrate_mongo_to_postgres", *args), report=report)
 
 
 def run_cutover(
@@ -1348,8 +1255,9 @@ def switch_to_mongo_only(directory: Path) -> None:
     MongoDB is pinned again (when recorded). The `postgres` service and the
     `DF_POSTGRES_*` variables leave the install: the variables go to `postgres-rollback.env`, the
     `postgres` volume stays. `DF_POSTGRES_SSLMODE` and `DF_POSTGRES_SSLROOTCERT` stay in `.env`.
-    The `mongo` service is the one the migration kept in `mongo-rollback.yaml`, or the current
-    template without it. All or nothing: a failure leaves the install files as they were.
+    The `mongo` service is the one the migration kept in `mongo-rollback.yaml`, whatever accounts
+    it uses, or the current template without it when `mongo-rollback.env` has a root account of its
+    own. All or nothing: a failure leaves the install files as they were.
 
     Raises:
         MigrationError: If `mongo-rollback.env` is missing.
@@ -1366,13 +1274,11 @@ def switch_to_mongo_only(directory: Path) -> None:
         compose = load_compose_file(_compose_file(directory))
         _remove_service(compose, DB_BACKEND_POSTGRES)
         _set_server_dependency(compose, DB_BACKEND_POSTGRES, present=False)
-        # Only a local MongoDB has its own root account.
-        if mongo_env.get("DF_MONGO_INITDB_ROOT_USERNAME"):
+        if kept_mongo_is_local(directory):
             init_mongo_path = directory / INIT_MONGO_SH
             init_mongo_path.write_text(MONGO_DB_INIT_SH)
             init_mongo_path.chmod(0o755)
-            kept_service = load_compose_file(directory / MONGO_ROLLBACK_SERVICE)
-            template = kept_service if DB_BACKEND_MONGO in kept_service else DOCKER_COMPOSE_MONGO_DB
+            template = _kept_mongo_service(directory) or DOCKER_COMPOSE_MONGO_DB
             _add_service(compose, directory, template, DB_BACKEND_MONGO)
             _set_server_dependency(compose, DB_BACKEND_MONGO, present=True)
         _set_server_database_envs(compose, DOCKER_COMPOSE_SERVER_MONGO_ENVS)

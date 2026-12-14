@@ -22,6 +22,7 @@ from deepfellow.common.registry import (
     parse_version,
     resolve_install_image,
     split_release_tag,
+    version_label,
     warn_version_check_skipped,
 )
 from deepfellow.common.version import compatible_tags
@@ -580,6 +581,25 @@ def test_resolve_install_image_server_local_image_error_names_component_and_call
     assert message.startswith("Server: `--server-local-image` needs an explicit image tag")
     assert "`--server-image <name>:<tag>`" in message
     assert "--infra" not in message
+
+
+# --- version_label ---
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        (f"{HUB}:v0.43.2", "0.43.2"),
+        (f"{HUB}:0.44.0", "0.44.0"),
+        (HUB, HUB),
+    ],
+)
+def test_version_label_is_tag_without_v_or_whole_reference(image: str, expected: str) -> None:
+    # Act
+    result = version_label(image)
+
+    # Assert
+    assert result == expected
 
 
 @pytest.mark.parametrize(

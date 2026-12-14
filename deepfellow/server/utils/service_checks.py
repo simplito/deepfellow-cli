@@ -20,10 +20,11 @@ from urllib.parse import quote
 from deepfellow.common.echo import echo
 from deepfellow.common.registry import parse_version
 from deepfellow.common.system import run
-from deepfellow.server.utils.mongo_migration import EXEC_GRACE, run_mongosh
 
 # Seconds a single in-container command may take before `timeout` stops it.
 EXEC_TIMEOUT = 30
+# Seconds the CLI waits for `docker compose exec` beyond a command's own in-container `timeout`.
+EXEC_GRACE = 30
 # Counting may scan a whole collection; a flush or save writes everything that is still in memory.
 COUNT_TIMEOUT = 600
 WRITE_TIMEOUT = 1800
@@ -303,6 +304,53 @@ def _exec(
     except ServiceCheckError as exc:
         reason = str(exc).strip() or f"it failed without a message (or took more than {timeout} s)"
         raise ServiceCheckError(f"{service}: {what}: {reason}") from exc
+    return output or ""
+
+
+def run_mongosh(
+    directory: Path,
+    statements: list[str],
+    raises: type[Exception] = ServiceCheckError,
+    timeout: int | None = None,
+) -> str:
+    """Run mongosh statements in the `mongo` container, passed on stdin so no secret shows up in arguments.
+
+    The statements are wrapped in a `try`/`catch` that writes the error to stderr and does `quit(1)` - mongosh
+    exits with 0 after an uncaught error in a stdin script, and its `print` and `console.error` both go to stdout.
+
+    Args:
+        directory: The install directory, where `compose.yaml` is.
+        statements: The mongosh statements to run, in order.
+        raises: The exception raised, with mongosh's stderr, when the statements fail.
+        timeout: Seconds mongosh may run; it is then stopped inside the container. No limit when `None`.
+
+    Returns:
+        What mongosh printed. It echoes the value of each statement read from stdin, so callers mark their own
+        output rather than reading the last line.
+
+    Raises:
+        Exception: `raises`, when mongosh fails or runs out of time.
+    """
+    body = "\n".join(f"  {statement}" for statement in statements)
+    script = (
+        f'try {{\n{body}\n}} catch (error) {{\n  process.stderr.write(String(error.message) + "\\n");\n  quit(1);\n}}\n'
+    )
+    exec_mongo = exec_command("mongo")
+    command = [*exec_mongo, "mongosh", "--quiet"]
+    if timeout is not None:
+        # The in-container `timeout` stops mongosh itself; the CLI's own limit is only a backstop for exec.
+        command = [*exec_mongo, "timeout", str(timeout), "mongosh", "--quiet"]
+    try:
+        output = run(
+            command,
+            cwd=directory,
+            raises=raises,
+            capture_output=True,
+            input=script,
+            timeout=None if timeout is None else timeout + EXEC_GRACE,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise raises(f"mongosh didn't finish within {timeout} s") from exc
     return output or ""
 
 

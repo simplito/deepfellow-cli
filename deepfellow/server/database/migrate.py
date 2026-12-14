@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LicenseRef-DeepFellow-Free
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
-"""Server database migrate typer command, and the migration steps `server update` runs too."""
+"""The migration of a MongoDB install to PostgreSQL, run by `server update` (through the 0.43 waypoint)."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -23,12 +23,10 @@ from deepfellow.common.disk import format_size, free_space
 from deepfellow.common.docker import load_compose_file
 from deepfellow.common.echo import echo
 from deepfellow.common.exceptions import DockerNetworkError, reraise_if_debug
-from deepfellow.common.install import assert_docker
+from deepfellow.common.registry import version_label
 from deepfellow.common.state import state
 from deepfellow.common.system import interrupt_on_termination, run
-from deepfellow.server.utils.docker import refuse_while_service_upgrade_unfinished, start_server
-from deepfellow.server.utils.mongo_migration import is_legacy_mongo_install
-from deepfellow.server.utils.options import directory_option
+from deepfellow.server.utils.docker import start_server
 from deepfellow.server.utils.postgres_migration import (
     EXIT_REFUSED,
     EXTERNAL_POSTGRES_SETUP,
@@ -36,11 +34,9 @@ from deepfellow.server.utils.postgres_migration import (
     MigrationError,
     MigrationStepError,
     add_postgres,
-    assert_image_supports_migration,
     check_external_postgres,
     discard_snapshot,
     forget_image_pin,
-    get_db_backend,
     installed_postgres_target,
     local_database_services,
     mark_postgres_written,
@@ -62,18 +58,15 @@ from deepfellow.server.utils.postgres_migration import (
     switch_to_postgres_only,
     take_snapshot,
 )
-from deepfellow.server.utils.validation import check_server_directory
-
-app = typer.Typer()
 
 DRIFT_ADVICE = (
     "If the cutover refused because MongoDB changed since the snapshot, something still wrote to it - make sure "
-    "nothing else uses this MongoDB and run the migration again (or pass --allow-drift to accept those changes "
-    "being left out)."
+    "nothing else uses this MongoDB and run `deepfellow server update` again (or pass --allow-drift to accept "
+    "those changes being left out)."
 )
 UNMAPPABLE_ADVICE = (
     "If the dry run found documents or collections it can't map to PostgreSQL (the UNMAPPABLE and UNMAPPED lines "
-    "above), fix them in MongoDB and run the migration again, or pass --skip-unmappable to leave them out."
+    "above), fix them in MongoDB and run `deepfellow server update` again, or pass --skip-unmappable to leave them out."
 )
 # Only given without --wipe-postgres, so when no earlier migration of this install wrote to this PostgreSQL
 # database (`postgres_may_hold_data()` turns --wipe-postgres on): the rows are someone else's data.
@@ -88,7 +81,7 @@ SNAPSHOT_SPACE_FACTOR = 2
 
 @dataclass
 class MigrationOptions:
-    """How to migrate: the options of `server database migrate`, some of which `server update` passes too."""
+    """How to migrate: the migration options of `server update`."""
 
     allow_drift: bool = False
     skip_unmappable: bool = False
@@ -141,13 +134,15 @@ def not_enough_space_message(snapshot_dir: Path, missing: int) -> str:
     )
 
 
-def preflight(directory: Path, snapshot_dir: Path, previous_image: str = "") -> None:
+def preflight(directory: Path, snapshot_dir: Path, previous_image: str = "", update_path: Sequence[str] = ()) -> None:
     """Print what the migration needs and does; refuse it when the snapshot doesn't fit. Changes nothing.
 
     Args:
         directory: The server install directory, on MongoDB.
         snapshot_dir: Where the snapshot is taken.
         previous_image: The image the install runs now, when the migration also moves it to a new one.
+        update_path: The images an update goes through, from the one the install runs on MongoDB to the
+            target, when it takes more than one step; printed first.
 
     Raises:
         MigrationError: If the MongoDB data size can't be found out, or the free space is below
@@ -172,8 +167,9 @@ def preflight(directory: Path, snapshot_dir: Path, previous_image: str = "") -> 
         if previous_image
         else ""
     )
+    path = f"Update path: {' → '.join(version_label(image) for image in update_path)}\n" if update_path else ""
     echo.info(
-        "Moving DeepFellow Server's data from MongoDB to PostgreSQL:\n"
+        f"{path}Moving DeepFellow Server's data from MongoDB to PostgreSQL:\n"
         f"  MongoDB data: {format_size(space.data_size)}\n"
         f"  Free disk space in {snapshot_dir.as_posix()}: {format_size(space.free)} "
         f"(the snapshot and its check need {format_size(space.needed)})\n"
@@ -182,26 +178,6 @@ def preflight(directory: Path, snapshot_dir: Path, previous_image: str = "") -> 
     )
     if space.missing:
         raise MigrationError(not_enough_space_message(snapshot_dir, space.missing))
-
-
-def _check_can_migrate(directory: Path) -> bool:
-    """Refuse an install that isn't on MongoDB or whose image can't run the migration. Changes nothing.
-
-    Returns:
-        Whether the image needs `prepare-source` before the snapshot.
-
-    Raises:
-        MigrationError: With the reason.
-    """
-    backend = get_db_backend(directory)
-    if backend != DB_BACKEND_MONGO:
-        raise MigrationError(f"DeepFellow Server already uses {backend}; there is nothing to migrate.")
-    if is_legacy_mongo_install(directory):
-        raise MigrationError(
-            "MongoDB still uses its root account for DeepFellow Server. Run `deepfellow server update` first, "
-            "which switches it, then try again."
-        )
-    return assert_image_supports_migration(directory)
 
 
 def confirm_wipe_postgres(
@@ -262,21 +238,6 @@ def choose_postgres(directory: Path, postgres_url: str) -> bool:
     return local
 
 
-def _confirm_migration() -> None:
-    """Ask before stopping the server for the migration; without `--yes` a non-interactive run doesn't go ahead.
-
-    Raises:
-        typer.Exit: If the operator declines (exit code 1 when non-interactive, so scripts see it).
-    """
-    if echo.confirm("Migrate DeepFellow Server from MongoDB to PostgreSQL now?", default=False):
-        return
-    echo.info("Migration cancelled; nothing was changed.")
-    if state.non_interactive:
-        echo.info("Pass --yes to migrate without asking.")
-        raise typer.Exit(1)
-    raise typer.Exit(0)
-
-
 def _report_failed_step(exc: BaseException, options: MigrationOptions) -> None:
     """Print why a migration step failed and, for a refused dry run or cutover, the likely ways forward."""
     if isinstance(exc, MigrationError | OSError | DockerNetworkError):
@@ -300,7 +261,6 @@ class _Migration:
         directory: Path,
         options: MigrationOptions,
         *,
-        prepare: bool,
         new_image: str,
         pull: bool,
         finish: Callable[[Path], None],
@@ -308,7 +268,6 @@ class _Migration:
     ) -> None:
         self.directory = directory
         self.options = options
-        self.prepare = prepare
         self.new_image = new_image
         self.pull = pull
         self.finish = finish
@@ -336,8 +295,7 @@ class _Migration:
             ("Stopping DeepFellow Server and Nightshift", self._stop_server),
             ("Starting the databases", self._start_databases),
         ]
-        if self.prepare:
-            steps.append(("Applying the pending MongoDB migrations (prepare-source)", self._prepare_source))
+        steps.append(("Applying the pending MongoDB migrations (prepare-source)", self._prepare_source))
         steps += [
             ("Taking a MongoDB snapshot and checking it", self._take_snapshot),
             ("Rehearsing the migration (dry run)", self._rehearse),
@@ -452,7 +410,7 @@ class _Migration:
         self.finish(self.directory)
 
     def _take_back(self, exc: BaseException) -> None:
-        """Put the install back on MongoDB (and its previous image) after a failed step, and start it again."""
+        """Put the install back on MongoDB after a failed step, and start it again (see `_restore_mongo_install()`)."""
         _report_failed_step(exc, self.options)
         report = self.report
         if self.archive is not None:
@@ -493,7 +451,9 @@ class _Migration:
         )
 
     def _restore_mongo_install(self) -> bool:
-        """Take back PostgreSQL and the new image pin, leaving the install on MongoDB as it was.
+        """Take back PostgreSQL and the new image pin, leaving the install on MongoDB.
+
+        It runs its previous image again, or `mongo_rollback_image()` of it once `prepare-source` ran.
 
         If the install files can't be restored, the operator is told how to finish by hand and the
         server is left stopped: its `compose.yaml` and `.env` may not agree on a backend.
@@ -525,23 +485,23 @@ def run_migration(
     directory: Path,
     options: MigrationOptions,
     *,
-    prepare: bool,
     new_image: str = "",
     pull: bool = True,
     finish: Callable[[Path], None] | None = None,
     server_stopped: bool = False,
 ) -> None:
-    """Move a MongoDB install to PostgreSQL, step by step: snapshot, dry run, cutover, then PostgreSQL only.
+    """Move a MongoDB install to PostgreSQL, step by step: prepare-source, snapshot, dry run, cutover, PostgreSQL only.
 
     Each step is printed as `[n/N] ...`. Stops at the first failed step with the install back on
-    MongoDB (and its previous image), as it was, and started again. The backend is switched only
+    MongoDB and started again: on its previous image, or on 0.42 once `prepare-source` changed the
+    data of an older one (see `mongo_rollback_image()`). The backend is switched only
     after the cutover succeeded. Asks nothing: the caller already checked and confirmed.
 
     Args:
         directory: The server install directory.
         options: How to migrate.
-        prepare: Run `prepare-source` before the snapshot (a PostgreSQL-only image).
-        new_image: Pin this image first (`server update`); a failure pins the previous one again.
+        new_image: Pin this image first (`server update`); a failure pins the previous one again (0.42 for an
+            older one once `prepare-source` ran).
         pull: Pull `new_image` for the install's services after pinning it (not for a local image).
         finish: Starts the install once it is on PostgreSQL; `start_server()` by default.
         server_stopped: Whether the caller stopped the running server already, so a failure before the migration
@@ -554,118 +514,8 @@ def run_migration(
     _Migration(
         directory,
         options,
-        prepare=prepare,
         new_image=new_image,
         pull=pull,
         finish=finish or start_server,
         server_stopped=server_stopped,
     ).run()
-
-
-def migrate_database(
-    directory: Path,
-    *,
-    allow_drift: bool = False,
-    skip_unmappable: bool = False,
-    snapshot_dir: Path = DF_SERVER_SNAPSHOT_DIRECTORY,
-    postgres_url: str = DF_POSTGRES_URL,
-    postgres_port: int = DF_POSTGRES_PORT,
-    postgres_database_name: str = DF_POSTGRES_DB,
-    postgres_username: str = "",
-    postgres_password: str = "",
-    wipe_postgres: bool = False,
-) -> None:
-    """Move a MongoDB install to PostgreSQL on its installed image (`server database migrate`).
-
-    Checks the install and its image, prints the pre-flight summary and asks, then runs the steps
-    (see `run_migration()`).
-
-    Args:
-        directory: The server install directory.
-        allow_drift: Pass `--allow-drift` to the cutover.
-        skip_unmappable: Pass `--skip-unmappable` to the dry run and the cutover.
-        snapshot_dir: Where to keep the MongoDB snapshot.
-        postgres_url: `host:port` of an external PostgreSQL; the default adds a local one.
-        postgres_port: Host port to publish a local PostgreSQL on.
-        postgres_database_name: PostgreSQL database name, of the local or the external one.
-        postgres_username: PostgreSQL username; generated for a local one when empty.
-        postgres_password: PostgreSQL password; generated for a local one when empty.
-        wipe_postgres: Don't ask; let the cutover delete rows PostgreSQL holds from an earlier migration.
-
-    Raises:
-        typer.Exit: If the install can't be migrated, the operator declines, or a step fails.
-    """
-    # Before anything is changed: the migration starts MongoDB, and its end starts DeepFellow Server.
-    refuse_while_service_upgrade_unfinished(directory, "The data can't be moved to PostgreSQL. Nothing was changed.")
-    try:
-        prepare = _check_can_migrate(directory)
-        preflight(directory, snapshot_dir)
-    except MigrationError as exc:
-        echo.error(str(exc))
-        reraise_if_debug(exc)
-
-    _confirm_migration()
-    local_postgres = choose_postgres(directory, postgres_url)
-    wipe_asked = not wipe_postgres
-    wipe_postgres = confirm_wipe_postgres(
-        directory, wipe_postgres, postgres_url, postgres_database_name, local_postgres
-    )
-    options = MigrationOptions(
-        allow_drift=allow_drift,
-        skip_unmappable=skip_unmappable,
-        snapshot_dir=snapshot_dir,
-        postgres_url=postgres_url,
-        postgres_port=postgres_port,
-        postgres_database_name=postgres_database_name,
-        postgres_username=postgres_username,
-        postgres_password=postgres_password,
-        local_postgres=local_postgres,
-        wipe_postgres=wipe_postgres,
-        wipe_asked=wipe_asked and wipe_postgres,
-    )
-    run_migration(directory, options, prepare=prepare)
-
-
-@app.command()
-def migrate(
-    directory: Path = directory_option(exists=True),
-    allow_drift: bool = typer.Option(
-        False, "--allow-drift", help="Migrate even if MongoDB changed since the snapshot (those changes are left out)."
-    ),
-    skip_unmappable: bool = typer.Option(
-        False,
-        "--skip-unmappable",
-        help="Migrate even if some documents can't be mapped to PostgreSQL (they're skipped).",
-    ),
-    snapshot_dir: Path = typer.Option(
-        DF_SERVER_SNAPSHOT_DIRECTORY, help="Directory for the MongoDB snapshot, kept after the migration."
-    ),
-    postgres_url: str = typer.Option(
-        DF_POSTGRES_URL,
-        help="host:port of an external PostgreSQL to migrate to. Default: asks whether to add a local one.",
-    ),
-    postgres_port: int = typer.Option(DF_POSTGRES_PORT, help="Host port to publish the local PostgreSQL on."),
-    postgres_database_name: str = typer.Option(DF_POSTGRES_DB, help="The name of the PostgreSQL database to use"),
-    postgres_username: str = typer.Option("", help="Username for PostgreSQL authentication"),
-    postgres_password: str = typer.Option("", help="Password for PostgreSQL authentication"),
-    wipe_postgres: bool = typer.Option(
-        False,
-        "--wipe-postgres",
-        help="Don't ask: delete what PostgreSQL holds from an earlier migration (e.g. one that was rolled back).",
-    ),
-) -> None:
-    """Move DeepFellow Server's data from MongoDB to PostgreSQL, or retry a move `server update` started."""
-    check_server_directory(directory)
-    assert_docker()
-    migrate_database(
-        directory,
-        allow_drift=allow_drift,
-        skip_unmappable=skip_unmappable,
-        snapshot_dir=snapshot_dir.expanduser().absolute(),
-        postgres_url=postgres_url,
-        postgres_port=postgres_port,
-        postgres_database_name=postgres_database_name,
-        postgres_username=postgres_username,
-        postgres_password=postgres_password,
-        wipe_postgres=wipe_postgres,
-    )
