@@ -1281,7 +1281,7 @@ def test_configure_falkordb_managed_generates_missing_password(
     }
     assert result.docker_compose == DOCKER_COMPOSE_FALKORDB
     assert mock_echo.info.call_count == 1
-    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768")
+    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768", None)
 
 
 @mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
@@ -1324,7 +1324,7 @@ def test_configure_falkordb_custom_prompts_for_host_port_and_password(
     }
     assert result.docker_compose == {}
     assert mock_echo.prompt_until_valid.call_count == 2
-    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768")
+    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768", None)
 
 
 @mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
@@ -1468,6 +1468,111 @@ def test_configure_graph_models_sparse_uses_user_answers_for_embedding(mock_echo
 
     assert result["DF_GRAPH__EMBEDDING_MODEL"] == "user-dense"
     assert result["DF_GRAPH__EMBEDDING_DIM"] == "512"
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_keeps_server_embedding_and_notes_other_request(mock_echo: mock.MagicMock):
+    mock_echo.prompt.side_effect = lambda message, default: default
+    server_graph = {"embedding_model": "server-model", "embedding_dim": 1024}
+
+    result = configure_graph_models({}, "new-model", "768", server_graph)
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "server-model"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "1024"
+    assert mock_echo.warning.call_count == 1
+    assert "keeps using server-model (size 1024), not new-model (size 768)" in mock_echo.warning.call_args.args[0]
+    assert mock_echo.confirm.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_keeps_server_embedding_size_when_only_size_differs(mock_echo: mock.MagicMock):
+    mock_echo.prompt.side_effect = lambda message, default: default
+    server_graph = {"embedding_model": "embed-model", "embedding_dim": 1024}
+
+    result = configure_graph_models({}, "embed-model", "768", server_graph)
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "embed-model"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "1024"
+    assert mock_echo.warning.call_count == 1
+    assert "keeps using embed-model (size 1024), not embed-model (size 768)" in mock_echo.warning.call_args.args[0]
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_says_nothing_when_server_embedding_matches_request(mock_echo: mock.MagicMock):
+    mock_echo.prompt.side_effect = lambda message, default: default
+    server_graph = {"embedding_model": "embed-model", "embedding_dim": 768}
+
+    result = configure_graph_models({}, "embed-model", "768", server_graph)
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "embed-model"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "768"
+    assert mock_echo.warning.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_uses_request_for_embedding_field_server_graph_lacks(mock_echo: mock.MagicMock):
+    mock_echo.prompt.side_effect = lambda message, default: default
+
+    result = configure_graph_models({}, "new-model", "768", {"embedding_model": "server-model"})
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "server-model"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "768"
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_uses_request_when_server_graph_is_empty(mock_echo: mock.MagicMock):
+    mock_echo.prompt.side_effect = lambda message, default: default
+
+    result = configure_graph_models({}, "new-model", "768", {})
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "new-model"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "768"
+    assert mock_echo.warning.call_count == 0
+
+
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_graph_models_keeps_server_embedding_over_dense_answers_for_sparse_vector_db(
+    mock_echo: mock.MagicMock,
+):
+    mock_echo.prompt.side_effect = ["llm", "discovery-llm", "other-dense", "512"]
+    server_graph = {"embedding_model": "server-dense", "embedding_dim": 768}
+
+    result = configure_graph_models({}, SPARSE_EMBEDDING_MODEL, SPARSE_EMBEDDING_SIZE, server_graph)
+
+    assert result["DF_GRAPH__EMBEDDING_MODEL"] == "server-dense"
+    assert result["DF_GRAPH__EMBEDDING_DIM"] == "768"
+    assert mock_echo.warning.call_count == 2
+    assert "keeps using server-dense (size 768), not other-dense (size 512)" in mock_echo.warning.call_args.args[0]
+
+
+@mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
+@mock.patch("deepfellow.server.utils.configure.generate_password", return_value="generated-password")
+@mock.patch("deepfellow.server.utils.configure.is_custom_falkordb", return_value=False)
+@mock.patch("deepfellow.server.utils.configure.should_use_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_falkordb_managed_passes_server_graph_to_graph_models(
+    mock_echo, mock_should_use_falkordb, mock_is_custom, mock_generate_password, mock_configure_graph_models
+):
+    server_graph = {"embedding_model": "server-model", "embedding_dim": 1024}
+
+    configure_falkordb(True, DF_FALKORDB_URL, "", "", "embed-model", "768", None, server_graph)
+
+    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768", server_graph)
+
+
+@mock.patch("deepfellow.server.utils.configure.configure_graph_models", return_value=GRAPH_MODEL_ENVS)
+@mock.patch("deepfellow.server.utils.configure.is_custom_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.should_use_falkordb", return_value=True)
+@mock.patch("deepfellow.server.utils.configure.echo")
+def test_configure_falkordb_custom_passes_server_graph_to_graph_models(
+    mock_echo, mock_should_use_falkordb, mock_is_custom, mock_configure_graph_models
+):
+    mock_echo.prompt_until_valid.side_effect = ["custom-falkordb:6379", "custom-password"]
+    server_graph = {"embedding_model": "server-model", "embedding_dim": 1024}
+
+    configure_falkordb(True, "custom-falkordb:6379", "", "", "embed-model", "768", None, server_graph)
+
+    assert mock_configure_graph_models.call_args == mock.call({}, "embed-model", "768", server_graph)
 
 
 @mock.patch("deepfellow.server.utils.configure.generate_password", return_value="generated-password")

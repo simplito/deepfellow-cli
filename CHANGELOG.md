@@ -11,12 +11,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `server update` and `deepfellow update` upgrade the bundled services to the CLI's versions, backed up and checked; `--skip-service-upgrade` skips it
 - A reinstall upgrades the bundled services holding data before rewriting `compose.yaml`
 - An interrupted upgrade of the bundled services continues on the next update; `RESTORE.txt` says how to undo it
+- `server config set` asks before a graph embedding change; `--allow-graph-embedding-change` skips it
 
 ### Changed
 
 - `server update` and `deepfellow update` take an install still on MongoDB to a version newer than 0.43 through the newest 0.43 release
 - Bundled FalkorDB is 4.22.6
 - `server install` refuses to start the bundled services on Docker volumes kept by `server uninstall`
+- A reinstall writes the Knowledge Graph's embedding model and size from `config.json` to `.env`
 
 ### Fixed
 

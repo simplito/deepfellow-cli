@@ -896,19 +896,52 @@ def _configure_graph_embedding(
     return str(model), str(size)
 
 
+def _keep_server_graph_embedding(
+    server_graph: dict[str, Any], embedding_model: str, embedding_size: str
+) -> tuple[str, str]:
+    """Keep the Knowledge Graph's embedding model and size that the server's config.json holds.
+
+    The server reads `DF_GRAPH__*` from `.env` on its first start only. Afterwards it ignores them, and a
+    graph accepts only the embedding model and size that built it. So `.env` keeps the server's values,
+    and a different request only gets a note.
+
+    Args:
+        server_graph: The `graph` section of the server's config.json, empty when it holds none.
+        embedding_model: The requested embedding model of the Knowledge Graph.
+        embedding_size: The requested embedding size of the Knowledge Graph.
+
+    Returns:
+        The embedding model and size for `.env`.
+    """
+    kept_model = str(server_graph.get("embedding_model") or embedding_model)
+    kept_size = str(server_graph.get("embedding_dim") or embedding_size)
+    if (kept_model, kept_size) != (embedding_model, embedding_size):
+        echo.warning(
+            "The server keeps the Knowledge Graph's embedding model and size in config.json and ignores these "
+            f"values from .env, so it keeps using {kept_model} (size {kept_size}), not {embedding_model} "
+            f"(size {embedding_size}). `deepfellow server config set` changes them, after a warning."
+        )
+    return kept_model, kept_size
+
+
 def configure_graph_models(
-    original_env: dict[str, Any], embedding_model: str | int, embedding_size: str | int
+    original_env: dict[str, Any],
+    embedding_model: str | int,
+    embedding_size: str | int,
+    server_graph: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Collect the models the Knowledge Graph uses.
 
     The LLMs are asked for (defaulting to a prior install's values, then to the CLI defaults). The
     embedding model and its size are taken from the vector DB configuration when it's dense; when
-    it's sparse, which the graph can't use, a dense embedding model is asked for instead.
+    it's sparse, which the graph can't use, a dense embedding model is asked for instead. When the
+    server's config.json already holds them, those are kept, and a different request only gets a note.
 
     Args:
         original_env: The prior install's .env content, if any.
         embedding_model: The vector DB's embedding model.
         embedding_size: The vector DB's embedding vector size.
+        server_graph: The `graph` section of the server's config.json, if any.
 
     Returns:
         The `DF_GRAPH__*` model envs.
@@ -926,6 +959,9 @@ def configure_graph_models(
     graph_embedding_model, graph_embedding_size = _configure_graph_embedding(
         original_graph, embedding_model, embedding_size
     )
+    graph_embedding_model, graph_embedding_size = _keep_server_graph_embedding(
+        server_graph or {}, graph_embedding_model, graph_embedding_size
+    )
     return {
         "DF_GRAPH__LLM_MODEL": llm_model,
         "DF_GRAPH__ONTOLOGY_DISCOVERY_LLM_MODEL": ontology_discovery_llm_model,
@@ -942,6 +978,7 @@ def configure_falkordb(
     embedding_model: str | int,
     embedding_size: str | int,
     original_env: dict[str, Any] | None = None,
+    server_graph: dict[str, Any] | None = None,
 ) -> FalkorDBConfig:
     """Collect info about the Knowledge Graph's FalkorDB instance and the models it uses.
 
@@ -953,6 +990,7 @@ def configure_falkordb(
         embedding_model: The vector DB's embedding model, reused by the Knowledge Graph unless it's sparse.
         embedding_size: The vector DB's embedding vector size, reused along with embedding_model.
         original_env: The prior install's .env content, if any.
+        server_graph: The `graph` section of the server's config.json, if any.
 
     Returns:
         FalkorDBConfig: The `DF_GRAPH__*` envs and, for a local FalkorDB, its compose service.
@@ -975,7 +1013,7 @@ def configure_falkordb(
                 "DF_GRAPH__PORT": port,
                 "DF_GRAPH__USERNAME": "",
                 "DF_GRAPH__PASSWORD": falkordb_password,
-                **configure_graph_models(original_env, embedding_model, embedding_size),
+                **configure_graph_models(original_env, embedding_model, embedding_size, server_graph),
             },
             docker_compose=DOCKER_COMPOSE_FALKORDB,
         )
@@ -1006,7 +1044,7 @@ def configure_falkordb(
                 default=str(original_graph.get("password") or ""),
                 password=True,
             ),
-            **configure_graph_models(original_env, embedding_model, embedding_size),
+            **configure_graph_models(original_env, embedding_model, embedding_size, server_graph),
         },
         docker_compose={},
     )
