@@ -94,7 +94,7 @@ def update(
         None, envvar="DF_TI_IMAGE", help=f"DeepFellow Threat Intelligence image. Default: {DF_TI_IMAGE}."
     ),
     tag: str | None = typer.Option(
-        None, help=f"DeepFellow Threat Intelligence image tag (e.g. v0.1.0) on {DF_TI_IMAGE_HUB}."
+        None, help=f"DeepFellow Threat Intelligence image tag (e.g. v0.2.0) on {DF_TI_IMAGE_HUB}."
     ),
     local_image: bool | None = typer.Option(
         None,
