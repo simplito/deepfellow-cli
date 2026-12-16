@@ -37,7 +37,7 @@ def _install(
 
 
 def test_default_image_is_pinned_to_v0_1_0() -> None:
-    assert DF_TI_IMAGE == "hub.simplito.com/deepfellow/deepfellow-ti:v0.1.0"
+    assert DF_TI_IMAGE == "hub.simplito.com/deepfellow/deepfellow-ti:v0.2.0"
 
 
 def test_default_port_is_8421() -> None:

@@ -64,7 +64,7 @@ def test_install_fresh_non_interactive_uses_defaults_and_local_infra(
 
     assert mock_install.call_args == mock.call(
         directory=directory,
-        image="hub.simplito.com/deepfellow/deepfellow-ti:v0.1.0",
+        image="hub.simplito.com/deepfellow/deepfellow-ti:v0.2.0",
         port=8421,
         bind_address="",
         docker_network="deepfellow-infra-net",

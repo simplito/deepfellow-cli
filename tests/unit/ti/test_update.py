@@ -13,9 +13,9 @@ from deepfellow.common.exceptions import InstallError
 from deepfellow.ti.update import update
 from deepfellow.ti.utils.install import read_existing_env
 
-PINNED = "hub.simplito.com/deepfellow/deepfellow-ti:v0.1.0"
+PINNED = "hub.simplito.com/deepfellow/deepfellow-ti:v0.2.0"
 OLD = "hub.simplito.com/deepfellow/deepfellow-ti:v0.0.9"
-NEWER = "hub.simplito.com/deepfellow/deepfellow-ti:v0.2.0"
+NEWER = "hub.simplito.com/deepfellow/deepfellow-ti:v0.3.0"
 
 
 def _set_image(ti_dir: Path, image: str) -> None:
@@ -48,7 +48,7 @@ def test_update_pulls_pinned_image_writes_stack_and_offers_restart(
     assert env["TI_API_KEY"] == "ti-api-key"
     assert load_compose_file(ti_dir / "compose.yaml")["services"]["ti"]["image"] == PINNED
     assert mock_refresh.call_args.args[0] == ti_dir
-    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence updated to 0.1.0.")
+    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence updated to 0.2.0.")
     assert mock_offer_restart.call_args == mock.call(ti_dir, "update")
 
 
@@ -69,7 +69,7 @@ def test_update_already_up_to_date_changes_nothing(
 
     assert mock_run.call_count == 0
     assert mock_offer_restart.call_count == 0
-    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence is already up to date (0.1.0).")
+    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence is already up to date (0.2.0).")
 
 
 @mock.patch("deepfellow.ti.update.offer_restart")
@@ -91,7 +91,7 @@ def test_update_stopped_ti_already_on_target_changes_nothing(
 
     assert mock_run.call_count == 0
     assert mock_offer_restart.call_count == 0
-    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence is already up to date (0.1.0).")
+    assert mock_echo.success.call_args == mock.call("DeepFellow Threat Intelligence is already up to date (0.2.0).")
 
 
 @mock.patch("deepfellow.ti.update.offer_restart")

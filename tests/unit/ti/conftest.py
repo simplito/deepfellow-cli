@@ -12,7 +12,7 @@ INSTALLED_ENV: dict[str, str] = {
     "TI_ADMIN_API_KEY": "ti-admin-api-key",
     "DF_INFRA_URL": "http://infra:8086",
     "DF_INFRA_API_KEY": "infra-api-key",
-    "DF_TI_IMAGE": "hub.simplito.com/deepfellow/deepfellow-ti:v0.1.0",
+    "DF_TI_IMAGE": "hub.simplito.com/deepfellow/deepfellow-ti:v0.2.0",
     "DF_TI_PORT": "8421",
     "DF_TI_BIND_ADDRESS": "",
     "DF_TI_DOCKER_NETWORK": "net",

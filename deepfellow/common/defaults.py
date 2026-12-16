@@ -571,7 +571,7 @@ WORKSPACE_REDIS_IMAGE = "redis:8.0@sha256:ae471bdc20de180beed36e347d170ec0bdf8fa
 DF_TI_DIRECTORY = DF_DEEPFELLOW_DIRECTORY / "ti"
 DF_TI_IMAGE_HUB = "hub.simplito.com/deepfellow/deepfellow-ti"
 # TI is versioned apart from the CLI, so its image is pinned here and a new TI version ships with a CLI release.
-DF_TI_IMAGE = f"{DF_TI_IMAGE_HUB}:v0.1.0"
+DF_TI_IMAGE = f"{DF_TI_IMAGE_HUB}:v0.2.0"
 DF_TI_PORT = 8421
 DF_TI_CONTAINER_PORT = 8000
 # Also the host name other containers on the infra network reach TI at (e.g. http://ti:8000).

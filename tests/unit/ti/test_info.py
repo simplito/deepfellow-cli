@@ -18,7 +18,7 @@ def test_info_shows_summary_with_hidden_keys(mock_echo: Mock, mock_running: Mock
     info(directory=ti_dir, secret=False)
 
     summary = mock_echo.info.call_args.args[0]
-    assert "[yellow]0.1.0[/yellow]" in summary
+    assert "[yellow]0.2.0[/yellow]" in summary
     assert "http://localhost:8421" in summary
     assert "http://ti:8000" in summary
     assert "http://infra:8086" in summary
