@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -192,6 +192,7 @@ class InstallContext:
     original_env_content: EnvDict
     log_level: str
     plugins_setup: str
+    config_json_settings: dict[str, Any] = field(default_factory=dict)
 
 
 def _validate_non_interactive_post_start_actions(
@@ -293,6 +294,7 @@ def inspect(
 
     env_file = directory / ".env"
     original_env_content: EnvDict = read_env_file_to_dict(env_file)
+    config_json_settings: dict[str, Any] = {}
     if env_file.is_file():
         # Only read config.json once a prior .env is confirmed for this directory - otherwise a
         # fresh install (no .env yet) would silently inherit config.json values left behind by any
@@ -327,6 +329,7 @@ def inspect(
         original_env_content,
         log_level,
         plugins_setup,
+        config_json_settings,
     )
 
 
@@ -983,7 +986,9 @@ def resolve(
     otel = configure_otel(directory, otel_url, original_env_content, otel_local, otel_collector_http_url)
 
     # The Knowledge Graph embeds with the vector DB's embedding model (a dense one is asked for instead if it's
-    # sparse); without a vector DB, the CLI's default one.
+    # sparse); without a vector DB, the CLI's default one. The server's config.json, which it reads instead of
+    # `.env` after its first start, wins over both.
+    server_graph = context.config_json_settings.get("graph")
     falkordb = configure_falkordb(
         falkordb_active,
         falkordb_url,
@@ -992,6 +997,7 @@ def resolve(
         str(vectordb_envs.get("DF_VECTOR_DATABASE__EMBEDDING__MODEL", DEFAULT_VECTOR_DATABASE["embedding"]["model"])),
         str(vectordb_envs.get("DF_VECTOR_DATABASE__EMBEDDING__SIZE", DEFAULT_VECTOR_DATABASE["embedding"]["size"])),
         original_env_content,
+        server_graph if isinstance(server_graph, dict) else None,
     )
 
     nightshift = configure_nightshift(

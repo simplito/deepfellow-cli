@@ -1081,6 +1081,44 @@ def test_inspect_normalizes_plugins_setup_from_config_json_back_to_a_string(
     assert json.loads(context.plugins_setup) == {"df_anonymize_models": ["model-a"]}
 
 
+@mock.patch("deepfellow.server.utils.install.read_config_json_settings")
+@MOCK_ENSURE_DIRECTORY
+@MOCK_ASSERT_DOCKER
+@MOCK_ECHO
+def test_inspect_keeps_config_json_settings_of_a_reinstall_in_context(
+    mock_echo: Mock,
+    mock_assert_docker: Mock,
+    mock_ensure_directory: Mock,
+    mock_read_config_json_settings: Mock,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("DF_LOG_LEVEL=INFO\n")
+    mock_read_config_json_settings.return_value = {"graph": {"embedding_model": "server-model"}}
+
+    context = inspect_util(directory=tmp_path, image="deepfellow-server:test", local_image=False, force_install=False)
+
+    assert context.config_json_settings == {"graph": {"embedding_model": "server-model"}}
+
+
+@mock.patch("deepfellow.server.utils.install.read_config_json_settings")
+@MOCK_ENSURE_DIRECTORY
+@MOCK_ASSERT_DOCKER
+@MOCK_ECHO
+def test_inspect_leaves_config_json_settings_empty_for_a_first_install(
+    mock_echo: Mock,
+    mock_assert_docker: Mock,
+    mock_ensure_directory: Mock,
+    mock_read_config_json_settings: Mock,
+    tmp_path: Path,
+) -> None:
+    mock_read_config_json_settings.return_value = {"graph": {"embedding_model": "another-installs-model"}}
+
+    context = inspect_util(directory=tmp_path, image="deepfellow-server:test", local_image=False, force_install=False)
+
+    assert context.config_json_settings == {}
+    assert mock_read_config_json_settings.call_count == 0
+
+
 @pytest.mark.parametrize(
     ("env_line", "expected_error"),
     [
@@ -5729,6 +5767,63 @@ def test_resolve_passes_vector_db_embedding_to_knowledge_graph(
 
     assert mock_configure_falkordb.call_count == 1
     assert mock_configure_falkordb.call_args.args[4:6] == (expected_model, expected_size)
+
+
+@pytest.mark.parametrize(
+    ("config_json_settings", "expected_server_graph"),
+    [
+        (
+            {"graph": {"embedding_model": "server-model", "embedding_dim": 768}},
+            {"embedding_model": "server-model", "embedding_dim": 768},
+        ),
+        ({}, None),
+        ({"graph": "not-an-object"}, None),
+    ],
+    ids=["graph-section", "no-config-json", "graph-is-not-an-object"],
+)
+@mock.patch("deepfellow.server.utils.install.configure_falkordb")
+@mock.patch("deepfellow.server.utils.install.configure_nightshift")
+@MOCK_CONFIGURE_OTEL
+@MOCK_CONFIGURE_VECTOR_DB
+@MOCK_CONFIGURE_INFRA
+@MOCK_CONFIGURE_POSTGRES
+@MOCK_ECHO
+def test_resolve_passes_server_graph_settings_to_knowledge_graph(
+    mock_echo: Mock,
+    mock_configure_postgres: Mock,
+    mock_configure_infra: Mock,
+    mock_configure_vector_db: Mock,
+    mock_configure_otel: Mock,
+    mock_configure_nightshift: Mock,
+    mock_configure_falkordb: Mock,
+    config_json_settings: dict[str, Any],
+    expected_server_graph: dict[str, Any] | None,
+    tmp_path: Path,
+) -> None:
+    configure_install_mocks(
+        mock_echo, mock_configure_postgres, mock_configure_infra, mock_configure_vector_db, mock_configure_otel
+    )
+    mock_configure_vector_db.return_value = (False, {"DF_VECTOR_DATABASE__PROVIDER__ACTIVE": "0"})
+    mock_configure_nightshift.return_value = NightshiftConfig(envs={}, docker_compose={})
+    mock_configure_falkordb.return_value = FalkorDBConfig(envs={"DF_GRAPH__ENABLED": "false"}, docker_compose={})
+    context = InstallContext(
+        resolved_template=None,
+        directory=tmp_path,
+        image="deepfellow/server:1.2.3",
+        original_env_content={},
+        log_level="INFO",
+        plugins_setup="{}",
+        config_json_settings=config_json_settings,
+    )
+    kwargs = install_kwargs(tmp_path)
+    for key in ("directory", "force_install", "template", "admin_name", "admin_email", "admin_password"):
+        del kwargs[key]
+    del kwargs["image"]
+
+    resolve(context, **kwargs)
+
+    assert mock_configure_falkordb.call_count == 1
+    assert mock_configure_falkordb.call_args.args[6:] == ({}, expected_server_graph)
 
 
 POSTGRES_ENVS = {
